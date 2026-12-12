@@ -35,9 +35,7 @@ use crate::nnue::accumulator::{
     apply_odd_features, load_tile, store_tile,
 };
 use crate::nnue::architecture::{L1, L2, L3, NetworkArchitecture};
-use crate::nnue::common::{
-    Aligned, OUTPUT_SCALE, Reader, VERSION, write_i8s, write_i16s, write_u32,
-};
+use crate::nnue::common::{Aligned, Reader, VERSION, write_i8s, write_i16s, write_u32};
 use crate::nnue::eval_file::NetworkFile;
 #[cfg(use_paired_widening_add)]
 use crate::nnue::feature_transformer::WIDENING_PAIR_ORDER;
@@ -61,7 +59,7 @@ const _: () = assert!(DIMENSIONS == L1);
 
 /// Default filename for Antichess's dedicated SFNNv20 network, which the
 /// Makefile's `ANTICHESS_NET` names too.
-pub const EVAL_FILE_DEFAULT_NAME: &str = "antichess-9dde4091383a.nnue";
+pub const EVAL_FILE_DEFAULT_NAME: &str = "antichess-f0223e0d8dbd.nnue";
 
 /// What sets Antichess's SFNNv20 networks apart from other variants: `"Anti"`.
 pub const ANTICHESS_HASH: u32 = 0x416E_7469;
@@ -941,8 +939,7 @@ impl AntichessNetwork {
 
         let raw = pos_raw_layer_stack(pos);
         let bucket = self.layer_stack_index[raw] as usize;
-        let output = self.network[bucket].propagate(features, &nnz_info);
-        output / OUTPUT_SCALE
+        self.network[bucket].propagate(features, &nnz_info)
     }
 
     /// Evaluates `pos` across all stored layer stacks for `eval` trace output.
@@ -962,7 +959,7 @@ impl AntichessNetwork {
             .iter_mut()
             .enumerate()
         {
-            *slot = self.network[i].propagate(features, &nnz_info) / OUTPUT_SCALE;
+            *slot = self.network[i].propagate(features, &nnz_info);
         }
         let correct_bucket = self.layer_stack_index[pos_raw_layer_stack(pos)] as usize;
         NnueEvalTrace {

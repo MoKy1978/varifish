@@ -19,27 +19,20 @@ A free and strong UCI engine for chess and its variants, written in Rust.
 ## Overview
 
 varifish is a translation of [Stockfish](https://github.com/official-stockfish/Stockfish)
-into Rust. In chess it plays exactly like Stockfish, move for move, at 99%+
-of its speed.
+into Rust. Chess and Chess960 follow Stockfish's search. Each of the other
+variants has its own neural network.
 
-It also plays [Atomic](https://lichess.org/variant/atomic),
+Play [Atomic](https://lichess.org/variant/atomic),
 [Three-check](https://lichess.org/variant/threeCheck),
-[Crazyhouse](https://lichess.org/variant/crazyhouse) and
-[Antichess](https://lichess.org/variant/antichess), each with a neural
-network of its own, stronger than
-[Atomic-Stockfish](https://github.com/Belzedar94/Atomic-Stockfish) in Atomic
-and than [Fairy-Stockfish](https://github.com/fairy-stockfish/Fairy-Stockfish)
-in the other three. More variants will follow: varifish is developed for
-[solvedchess.com](https://solvedchess.com), which works out who wins in chess
-variants.
-
-varifish has no board of its own: use it from a chess GUI, or try it in your
-browser at [solvedchess.com/varifish](https://solvedchess.com/varifish).
+[Crazyhouse](https://lichess.org/variant/crazyhouse) or
+[Antichess](https://lichess.org/variant/antichess) in a chess GUI or at
+[solvedchess.com/varifish](https://solvedchess.com/varifish).
 
 ## Strength
 
-One thread each, on a Ryzen 7 7700, from balanced openings that strong
-players reach on Lichess:
+These matches used varifish **0.2.0** in Atomic and **0.3.0** in the other
+three variants. Each engine used one thread on a Ryzen 7 7700. Openings
+came from balanced positions reached by strong Lichess players.
 
 | Variant | varifish against | Time control | Game pairs | Elo |
 | --- | --- | --- | --- | --- |
@@ -48,12 +41,14 @@ players reach on Lichess:
 | Crazyhouse | Fairy-Stockfish | 8 s + 0.08 s | 1,000 | +96.6 [+82.4, +111.0] |
 | Antichess | Fairy-Stockfish | 8 s + 0.08 s | 1,000 | +53.6 [+42.6, +64.6] |
 
-Atomic's games were played by varifish 0.2.0, the others by 0.3.0, against
-Atomic-Stockfish's master at 63238876 and Fairy-Stockfish's at 52838835.
+The opponents were [Atomic-Stockfish at 63238876](https://github.com/Belzedar94/Atomic-Stockfish/commit/63238876)
+and [Fairy-Stockfish at 52838835](https://github.com/fairy-stockfish/Fairy-Stockfish/commit/52838835).
+The Atomic and Antichess networks below have changed since these matches.
 
-In chess, varifish follows Stockfish's master at
-[`96b1f64e`](https://github.com/official-stockfish/Stockfish/commit/96b1f64ec4b4bf725e6e5443fe99d14bac003f81)
-and plays the exact same moves, node for node, at 99%+ of its speed.
+The current chess reference is Stockfish
+[`feb944e2`](https://github.com/official-stockfish/Stockfish/commit/feb944e2d7a5549e46a7fa741422e2729b4be706).
+We compare evaluations, principal variations and best moves at fixed
+search limits.
 
 ## Getting started
 
@@ -82,20 +77,23 @@ and save them next to the program.
 
 ### Playing chess
 
-1. Download `chess-cffaa7088d7d.nnue` from the
-   [networks release](https://github.com/aiorla/varifish/releases/tag/networks)
+1. Download
+   [`chess-6abd563d6cfa.nnue`](https://github.com/aiorla/varifish/releases/download/networks/chess-6abd563d6cfa.nnue)
    and save it next to the program. It is Stockfish's network
-   `nn-cffaa7088d7d.nnue`, unchanged.
+   `nn-6abd563d6cfa.nnue`, unchanged.
 2. Add varifish to any GUI that takes UCI engines, such as
    [En Croissant](https://encroissant.org),
    [Cute Chess](https://github.com/cutechess/cutechess),
    [Nibbler](https://github.com/rooklift/nibbler) or
    [Arena](http://www.playwitharena.de).
 
+For Chess960 (Fischer Random), use the same network and set `UCI_Chess960` to
+`true`; castling moves are written from the king's square to its rook's square.
+
 ### Playing Atomic
 
-1. Download `atomic-b0d279b9e021.nnue` from the
-   [networks release](https://github.com/aiorla/varifish/releases/tag/networks)
+1. Download
+   [`atomic-0a724ee71c74.nnue`](https://github.com/aiorla/varifish/releases/download/networks/atomic-0a724ee71c74.nnue)
    and save it next to the program.
 2. In a GUI that plays variants, such as
    [Cute Chess](https://github.com/cutechess/cutechess), choose Atomic;
@@ -103,8 +101,8 @@ and save them next to the program.
 
 ### Playing Three-check
 
-1. Download `3check-ae396b7e8123.nnue` from the
-   [networks release](https://github.com/aiorla/varifish/releases/tag/networks)
+1. Download
+   [`3check-ae396b7e8123.nnue`](https://github.com/aiorla/varifish/releases/download/networks/3check-ae396b7e8123.nnue)
    and save it next to the program.
 2. Choose Three-check in a GUI that plays variants, or set the option
    `UCI_Variant` to `3check`.
@@ -116,8 +114,8 @@ checks given at the end, as XBoard's do (`+0+0`).
 
 ### Playing Crazyhouse
 
-1. Download `crazyhouse-b39a7a9b9831.nnue` from the
-   [networks release](https://github.com/aiorla/varifish/releases/tag/networks)
+1. Download
+   [`crazyhouse-b39a7a9b9831.nnue`](https://github.com/aiorla/varifish/releases/download/networks/crazyhouse-b39a7a9b9831.nnue)
    and save it next to the program.
 2. Choose Crazyhouse in a GUI that plays variants, or set the option
    `UCI_Variant` to `crazyhouse`.
@@ -128,8 +126,8 @@ extra slash (`/QNp`), mark promoted pieces with `~`, and write drops in UCI as
 
 ### Playing Antichess
 
-1. Download `antichess-9dde4091383a.nnue` from the
-   [networks release](https://github.com/aiorla/varifish/releases/tag/networks)
+1. Download
+   [`antichess-f0223e0d8dbd.nnue`](https://github.com/aiorla/varifish/releases/download/networks/antichess-f0223e0d8dbd.nnue)
    and save it next to the program.
 2. Choose Antichess in a GUI that plays variants, or set the option
    `UCI_Variant` to `antichess`.
@@ -149,8 +147,10 @@ varifish takes Stockfish's UCI commands and options. The main ones:
 | `Hash` | 16 | The memory for the search, in MB. |
 | `MultiPV` | 1 | The number of best lines to show. |
 | `UCI_Variant` | `chess` | `chess`, `atomic`, `3check`, `crazyhouse` or `antichess`. |
+| `UCI_Chess960` | `false` | Plays Chess960 (X-FEN / Shredder-FEN castling rights and king-to-rook castling moves). |
+| `UCI_ShowWDL` | `false` | Reports win, draw and loss chances in search output (chess and Atomic). |
 | `EvalFile` | empty | Another network, or a variant's in another folder. Empty, each variant's own, next to the program. |
-| `SyzygyPath` | empty | Syzygy tablebases: `.rtbw`/`.rtbz` for chess, `.atbw`/`.atbz` for Atomic, which [Lichess offers](https://tablebase.lichess.ovh/tables/atomic/); none for Three-check, Crazyhouse or Antichess yet. |
+| `SyzygyPath` | empty | Syzygy tablebases: `.rtbw`/`.rtbz` for chess (up to 7 pieces), `.atbw`/`.atbz` for Atomic and `.gtbw`/`.stbw`/`.gtbz`/`.stbz` for Antichess (up to 6 pieces, which [Lichess offers](https://tablebase.lichess.ovh/tables/)); none for Three-check or Crazyhouse. |
 
 A command given on the command line runs on its own, as in `./varifish bench`,
 which needs chess's network next to the program.
@@ -161,16 +161,44 @@ With `make`, `curl` and [Rust](https://rustup.rs):
 
 ```sh
 make build chess-net
-printf 'setoption name EvalFile value nets/chess-cffaa7088d7d.nnue\nbench\nquit\n' | ./varifish
+printf 'setoption name EvalFile value nets/chess-6abd563d6cfa.nnue\nbench\nquit\n' | ./varifish
 ```
 
 `make build` builds for this computer, and `make chess-net` downloads chess's
 network into `nets/` (`make net` downloads every variant's, and `make
 atomic-net`, `3check-net`, `crazyhouse-net` and `antichess-net` one each);
 `make help` lists the other builds, among them `ARCH=x86-64-universal` and
-`ARCH=arm64-universal`, which the releases build, and `ARCH=wasm32` for web
-pages ([web/varifish.js](web/varifish.js) runs it). `cargo test` runs
-the tests.
+`ARCH=arm64-universal`, which the releases build, `make bolt` (Linux BOLT
+layout with LLVM's `bolt`), `make pgo` (single-ARCH LLVM PGO with
+`rustup component add llvm-tools`, as macOS releases use), and `ARCH=wasm32` /
+`ARCH=wasm32-relaxed-simd` for web pages. `cargo test` runs the tests.
+
+### The browser build
+
+For the browser, `web/build.sh` packages both the plain SIMD and relaxed SIMD
+WebAssembly builds with `web/varifish.js` and its workers into `web/dist` (or
+the folder given last), gzipped with a `manifest.json` indexing each variant's
+files under `games`:
+
+```sh
+rustup target add wasm32-wasip1-threads
+make net
+web/build.sh \
+    --network chess=nets/chess-6abd563d6cfa.nnue \
+    --network atomic=nets/atomic-0a724ee71c74.nnue \
+    --network 3check=nets/3check-ae396b7e8123.nnue \
+    --network crazyhouse=nets/crazyhouse-b39a7a9b9831.nnue \
+    --network antichess=nets/antichess-f0223e0d8dbd.nnue \
+    [--tablebases DIR] [--share DIR]... [OUT]
+```
+
+Chess960 reuses `chess`'s network with `UCI_Chess960` enabled. `--tablebases`
+includes Atomic's 3- and 4-piece `.atbw` files; `--share DIR` references
+identical files from a sibling build folder instead of copying them. See
+[web/varifish.js](web/varifish.js) for the JavaScript API. Because threads share
+memory, serve the page cross-origin isolated
+(`Cross-Origin-Opener-Policy: same-origin` and
+`Cross-Origin-Embedder-Policy: require-corp`).
 
 ## Acknowledgements
 
@@ -202,6 +230,7 @@ Chess's network is Stockfish's, under Stockfish's license, the same. The
 other variants' networks are varifish's own, under the same license. Atomic's
 was trained on games that varifish played against itself, their positions
 scored by its searches with a network fine-tuned from Atomic-Stockfish's;
-Three-check's, Crazyhouse's and Antichess's on games that Fairy-Stockfish
-played and scored, with the networks above, used with their authors'
-permission.
+Three-check's and Crazyhouse's on games that Fairy-Stockfish played and scored
+with the networks above, and Antichess's on those games together with varifish's
+own games scored with its earlier Antichess network derived from them, used with
+the original network authors' permission.

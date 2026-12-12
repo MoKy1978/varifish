@@ -14,7 +14,7 @@ use std::mem::MaybeUninit;
 use crate::memory::LargePageBox;
 use crate::nnue::accumulator::{AccumulatorCaches, AccumulatorStack};
 use crate::nnue::architecture::{L1, NetworkArchitecture};
-use crate::nnue::common::{Aligned, OUTPUT_SCALE};
+use crate::nnue::common::Aligned;
 use crate::nnue::eval_file::NetworkFile;
 use crate::nnue::feature_transformer::FeatureTransformer;
 use crate::nnue::network::{
@@ -207,8 +207,7 @@ impl CrazyhouseNetwork {
             &mut transformed_features,
             &mut nnz_info,
         );
-        let positional = self.network[bucket].propagate(transformed_features, &nnz_info);
-        positional / OUTPUT_SCALE
+        self.network[bucket].propagate(transformed_features, &nnz_info)
     }
 
     /// Evaluates every stored layer stack on `pos`, for `eval`.
@@ -234,7 +233,7 @@ impl CrazyhouseNetwork {
         NnueEvalTrace {
             positional: std::array::from_fn(|bucket| {
                 if bucket < layer_stacks {
-                    self.network[bucket].propagate(transformed_features, &nnz_info) / OUTPUT_SCALE
+                    self.network[bucket].propagate(transformed_features, &nnz_info)
                 } else {
                     VALUE_ZERO
                 }
@@ -448,5 +447,40 @@ mod tests {
             pos.do_move(mv, gives_check, dirties);
         }
         assert!(drop_plies > 0, "expected at least one drop in random play");
+
+        // Delayed evaluations (skipping plies) across queen/rook drops and
+        // castling must also match from-scratch via hybrid accumulator updates.
+        for skip in [2usize, 3] {
+            let mut pos = Position::<Crazyhouse>::from_fen(
+                "r3k2r/ppp2ppp/2n1p3/4P3/1b1P4/2NB4/PP3PPP/R3K2R[QRqr] w KQkq - 0 1",
+                false,
+            )
+            .unwrap();
+            accumulators.reset();
+            let _ = eval_net.evaluate(&pos, &mut accumulators, &mut caches);
+            let mut rng = Prng::new(0x5A68_0002 + skip as u64);
+            let mut drop_plies = 0usize;
+            for ply in 0usize..60 {
+                let moves = MoveList::new::<ALL>(&pos);
+                if moves.is_empty() {
+                    break;
+                }
+                let mv = moves.as_slice()[(rng.rand64() as usize) % moves.len()];
+                if mv.is_drop() {
+                    drop_plies += 1;
+                }
+                let gives_check = pos.gives_check(mv);
+                let dirties = accumulators.push(&pos);
+                pos.do_move(mv, gives_check, dirties);
+                if (ply + 1).is_multiple_of(skip) && !pos.in_check() {
+                    let inc = eval_net.evaluate(&pos, &mut accumulators, &mut caches);
+                    let mut fresh_acc = AccumulatorStack::new();
+                    let mut fresh_cache = caches_for(eval_net);
+                    let fresh = eval_net.evaluate(&pos, &mut fresh_acc, &mut fresh_cache);
+                    assert_eq!(inc, fresh, "skip={skip} ply={ply} at {}", pos.fen());
+                }
+            }
+            assert!(drop_plies > 0, "expected drops for skip={skip}");
+        }
     }
 }

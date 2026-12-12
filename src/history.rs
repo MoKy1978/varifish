@@ -9,6 +9,7 @@
 use std::sync::atomic::AtomicI16;
 use std::sync::atomic::Ordering::Relaxed;
 
+use crate::bitboard::Bitboard;
 use crate::memory::{LargePageArray, LargePageBox};
 use crate::position::Position;
 use crate::types::*;
@@ -153,9 +154,24 @@ pub type ButterflyHistory = [[StatsEntry<7183>; UINT_16_HISTORY_SIZE]; COLOR_NB]
 /// improve move ordering near the root
 pub type LowPlyHistory = [[StatsEntry<7183>; UINT_16_HISTORY_SIZE]; LOW_PLY_HISTORY_SIZE];
 
-/// CapturePieceToHistory is addressed by a move's [piece][to][attacked to][captured piece
-/// type]
-pub type CapturePieceToHistory = [[[[StatsEntry<10692>; PIECE_TYPE_NB]; 2]; SQUARE_NB]; PIECE_NB];
+pub type CaptureHistoryEntry = StatsEntry<10692>;
+
+/// Number of `[piece][to][attacked to][captured piece type]` entries in
+/// `CapturePieceToHistory`.
+pub const CAPTURE_HISTORY_NB: usize = PIECE_NB * SQUARE_NB * 2 * PIECE_TYPE_NB;
+
+/// CapturePieceToHistory is addressed by a move's `[piece][to][attacked to][captured piece type]`
+/// via `capture_entry_index`.
+pub type CapturePieceToHistory = [CaptureHistoryEntry; CAPTURE_HISTORY_NB];
+
+/// Flat index into `CapturePieceToHistory` for `m` on `pos` before the move.
+#[inline(always)]
+pub fn capture_entry_index<V: Variant>(pos: &Position<V>, m: Move, threats: Bitboard) -> u16 {
+    let to = m.to_sq();
+    ((((pos.moved_piece(m).idx() * SQUARE_NB + to.idx()) * 2 + threats.has(to) as usize)
+        * PIECE_TYPE_NB)
+        + pos.piece_on(to).type_of().idx()) as u16
+}
 
 /// Number of `[piece][to]` entries in a flat piece-to history table.
 pub const PIECE_TO_NB: usize = PIECE_NB * SQUARE_NB;

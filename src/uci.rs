@@ -472,9 +472,10 @@ const WIN_RATE_CHESS: ([f64; 4], [f64; 4]) = (
 );
 
 /// Atomic's, fitted by Stockfish's WDL_model on 17,922 of varifish's games
-/// with its default network, atomic-b0d279b9e021, at the long time control:
-/// the mover wins half of such games at 360 on a full board, at 395 at 58
-/// and at 552 at 17.
+/// with atomic-b0d279b9e021 at the long time control (kept for
+/// atomic-0a724ee71c74, which matches atomic-b0d279b9e021 within 0.5% on their
+/// shared LTC games): the mover wins half of such games at 360 on a full board,
+/// at 395 at 58 and at 552 at 17.
 const WIN_RATE_ATOMIC: ([f64; 4], [f64; 4]) = (
     [-261.46420480, 803.95147110, -900.94914215, 753.53820466],
     [-99.25575605, 238.19540550, -150.67070761, 115.23634613],
@@ -757,7 +758,7 @@ mod tests {
     }
 
     const NETWORK_INFO: &str = concat!(
-        "info string NNUE evaluation using chess-cffaa7088d7d.nnue \
+        "info string NNUE evaluation using chess-6abd563d6cfa.nnue \
          (135MiB, (131952, 1024, 32, 32, 1))\n",
         replica!()
     );
@@ -882,12 +883,12 @@ mod tests {
                 "readyok\n{}\
                  info string ERROR: Network evaluation parameters compatible with the engine \
                  must be available.\n\
-                 info string ERROR: The network file chess-cffaa7088d7d.nnue was not loaded \
+                 info string ERROR: The network file chess-6abd563d6cfa.nnue was not loaded \
                  successfully.\n\
                  info string ERROR: The UCI option EvalFile might need to specify the full \
                  path, including the directory name, to the network file.\n\
                  info string ERROR: The default net can be downloaded from: \
-                 https://github.com/aiorla/varifish/releases/download/networks/chess-cffaa7088d7d.nnue\n\
+                 https://github.com/aiorla/varifish/releases/download/networks/chess-6abd563d6cfa.nnue\n\
                  info string ERROR: The engine will be terminated now.\n",
                 go_info(1)
             )
@@ -1108,7 +1109,7 @@ mod tests {
     const ATOMIC_NETWORK_INFO: &str = concat!(
         "info string NNUE evaluation using Atomic \
          FullThreats+PP_3Wide+K32H3 SFNNv20 \
-         atomic-b0d279b9e021.nnue (128MiB, (131952, 1024, 32, 32, 1))\n",
+         atomic-0a724ee71c74.nnue (128MiB, (131952, 1024, 32, 32, 1))\n",
         replica!()
     );
 
@@ -1140,12 +1141,12 @@ mod tests {
                 "{}\
                  info string ERROR: Network evaluation parameters compatible with the engine \
                  must be available.\n\
-                 info string ERROR: The network file atomic-b0d279b9e021.nnue was not loaded \
+                 info string ERROR: The network file atomic-0a724ee71c74.nnue was not loaded \
                  successfully.\n\
                  info string ERROR: The UCI option EvalFile might need to specify the full \
                  path, including the directory name, to the network file.\n\
                  info string ERROR: The default net can be downloaded from: \
-                 https://github.com/aiorla/varifish/releases/download/networks/atomic-b0d279b9e021.nnue\n\
+                 https://github.com/aiorla/varifish/releases/download/networks/atomic-0a724ee71c74.nnue\n\
                  info string ERROR: The engine will be terminated now.\n",
                 go_info(1)
             )

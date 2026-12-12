@@ -29,8 +29,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use crate::bitboard::{Bitboard, pawn_single_push_bb};
 use crate::history::{
     CORRECTION_HISTORY_LIMIT, Fill, FillShared, LOW_PLY_HISTORY_SIZE, PieceToHistory,
-    SharedHistories, TTMoveHistory, WorkerHistories, continuation_correction_index,
-    continuation_index, piece_to_index,
+    SharedHistories, TTMoveHistory, WorkerHistories, capture_entry_index,
+    continuation_correction_index, continuation_index, piece_to_index,
 };
 use crate::memory::LargePageBox;
 use crate::misc::{
@@ -290,6 +290,7 @@ impl IndexMut<i32> for PvTable {
 pub struct Stack {
     continuation_history: u16,
     continuation_correction_history: u16,
+    capture_entry: u16,
     current_move: Move,
     excluded_move: Move,
     static_eval: Value,
@@ -299,7 +300,6 @@ pub struct Stack {
     tt_pv: bool,
     tt_hit: bool,
     follow_pv: bool,
-    capture_to_attacked: bool,
     cutoff_cnt: i32,
     reduction: i32,
     prior_nmp_fail_high: i32,
@@ -365,6 +365,8 @@ impl RootMove {
     pub fn new(m: Move) -> RootMove {
         let mut pv = Vec::with_capacity(MAX_PLY as usize);
         pv.push(m);
+        let mut previous_pv = Vec::with_capacity(MAX_PLY as usize);
+        previous_pv.push(m);
         RootMove {
             effort: 0,
             score: -VALUE_INFINITE,
@@ -379,7 +381,7 @@ impl RootMove {
             tb_rank: 0,
             tb_score: 0,
             pv,
-            previous_pv: Vec::with_capacity(MAX_PLY as usize),
+            previous_pv,
         }
     }
 
@@ -930,7 +932,7 @@ fn syzygy_extend_pv<V: Variant>(
     let time_abort = || {
         limits.npmsec == 0
             && (limits.use_time_management()
-                || (V::ATOMIC && limits.infinite != 0 && stop.load(Relaxed)))
+                || ((V::ATOMIC || V::ANTICHESS) && limits.infinite != 0 && stop.load(Relaxed)))
             && 2.0 * multi_pv as f64 * t_start.elapsed().as_secs_f64() * 1000.0
                 >= f64::from(move_overhead)
     };
@@ -1298,6 +1300,10 @@ impl<V: Variant> Worker<V> {
                 depth: 0,
                 score: Score::new(v, pos),
             });
+            // Wait for "stop" or "ponderhit" in ponder and infinite mode (see below)
+            while !sh.stop.load(Relaxed) && (sh.ponder.load(Relaxed) || self.limits.infinite != 0) {
+                std::hint::spin_loop();
+            }
             (updates.on_bestmove)(&move_to_uci(Move::none(), false), "");
             return;
         }
@@ -1532,7 +1538,6 @@ impl<V: Variant> Worker<V> {
         multi_pv = multi_pv.min(self.root_moves.len());
 
         let mut search_again_counter = 0;
-        let mut fail_high_recovery = 0;
         let mut uci_pv_sent = false;
 
         self.hist.low_ply_history.fill(105);
@@ -1615,18 +1620,13 @@ impl<V: Variant> Worker<V> {
                 // Start with a small aspiration window and, in the case of a
                 // fail high/low, enlarge the window progressively.
                 let mut failed_high_cnt = 0;
-                if pv_idx == 0 {
-                    fail_high_recovery = (fail_high_recovery - 2).max(0);
-                }
                 loop {
                     // Adjust the effective depth searched, but ensure at
                     // least one effective increment for every four
                     // searchAgain steps (see issue #2717).
-                    let adjusted_depth = (self.root_depth
-                        - failed_high_cnt
-                        - fail_high_recovery
-                        - 3 * (search_again_counter + 1) / 4)
-                        .max(1);
+                    let adjusted_depth =
+                        (self.root_depth - failed_high_cnt - 3 * (search_again_counter + 1) / 4)
+                            .max(1);
                     let best_value =
                         self.search::<ROOT>(sh, pos, ROOT_SS, alpha, beta, adjusted_depth, false);
 
@@ -1679,11 +1679,6 @@ impl<V: Variant> Worker<V> {
                     delta += 49 * delta / 128;
 
                     debug_assert!(alpha >= -VALUE_INFINITE && beta <= VALUE_INFINITE);
-                }
-
-                // Gradually increase depth after reduced depth search
-                if failed_high_cnt > 0 && pv_idx == 0 {
-                    fail_high_recovery = (failed_high_cnt + 1) / 2 + 2;
                 }
 
                 if sh.stop.load(Relaxed) && pv_idx != 0 {
@@ -1741,9 +1736,44 @@ impl<V: Variant> Worker<V> {
                     }
                 }
 
-                // Sort the PV lines searched so far and update the GUI
-                self.root_moves[pv_first..=pv_idx].sort_by(root_order);
+                if multi_pv > 1 {
+                    // With rootInTB, tbRank may order rootMoves by DTZ: after a
+                    // rep for wins, and for losses with drawing chances. For
+                    // MultiPV analysis this can lead to a non-monotonic order of
+                    // mate scores. So once search has proven a mate or mated-in
+                    // score, we order such lines by mate score.
+                    if self.tb_config.root_in_tb {
+                        if !self.root_moves[pv_idx].is_inexact() {
+                            let searched = &self.root_moves[pv_idx];
+                            debug_assert!(
+                                !((searched.tb_rank >= 0 && is_mated(searched.score))
+                                    || (searched.tb_rank <= 0 && is_mate(searched.score)))
+                            );
+                            if searched.tb_rank > 0 && is_mate(searched.score) {
+                                self.root_moves[pv_idx].tb_rank = self.root_moves[pv_idx]
+                                    .tb_rank
+                                    .max(self.root_moves[0].tb_rank);
+                            } else if searched.tb_rank < 0 && is_mated(searched.score) {
+                                let min_rank = self.root_moves[..multi_pv]
+                                    .iter()
+                                    .map(|rm| rm.tb_rank)
+                                    .fold(self.root_moves[pv_idx].tb_rank, i32::min);
+                                self.root_moves[pv_idx].tb_rank = min_rank;
+                            }
+                        }
+                        self.root_moves[..=pv_idx].sort_by(|a, b| {
+                            if a.tb_rank != b.tb_rank {
+                                b.tb_rank.cmp(&a.tb_rank)
+                            } else {
+                                root_order(a, b)
+                            }
+                        });
+                    } else {
+                        self.root_moves[pv_first..=pv_idx].sort_by(root_order);
+                    }
+                }
 
+                // Having sorted the PV lines searched so far, we update the GUI
                 if main_thread
                     && !sh.stop.load(Relaxed)
                     && (pv_idx + 1 == multi_pv || self.nodes() > NODES_LIMIT_OUTPUT)
@@ -1962,10 +1992,23 @@ impl<V: Variant> Worker<V> {
                     .position(|rm| rm.pv[0] == pick)
                     .expect("the skill picks a root move");
                 self.root_moves.swap(0, i);
-                // A mated score of a worse line is only a bound: the best
-                // line's mate may be further away.
-                if is_loss(self.root_moves[0].score) && self.root_moves[0].score < best_score {
-                    self.root_moves[0].inexact_lower = true;
+                let rm = &mut self.root_moves[0];
+
+                // Make sure we do not show an exact and too short mated-in score
+                if rm.score == -VALUE_INFINITE {
+                    if rm.previous_score != -VALUE_INFINITE
+                        && is_loss(rm.previous_score)
+                        && rm.previous_score < best_score
+                    {
+                        rm.score = rm.previous_score;
+                        rm.uci_score = rm.previous_score;
+                        rm.pv.clone_from(&rm.previous_pv);
+                        rm.inexact_lower = true;
+                        rm.inexact_upper = false;
+                    }
+                } else if is_loss(rm.score) && rm.score < best_score {
+                    rm.inexact_lower = true;
+                    rm.inexact_upper = false;
                 }
                 uci_pv_sent = false;
             }
@@ -2016,7 +2059,9 @@ impl<V: Variant> Worker<V> {
             prefetch(&cch[index & (PIECE_NB * SQUARE_NB - 1)][pc.idx()][to.idx()]);
         }
 
-        self.stack[ss].capture_to_attacked = capture && pos.threats_by(ALL_PIECES).has(to);
+        if capture {
+            self.stack[ss].capture_entry = capture_entry_index(pos, mv, pos.threats_by(ALL_PIECES));
+        }
 
         increment(&self.counters.nodes);
 
@@ -2041,7 +2086,6 @@ impl<V: Variant> Worker<V> {
     fn do_null_move(&mut self, pos: &mut Position<V>, ss: usize) {
         pos.do_null_move();
         let st = &mut self.stack[ss];
-        st.capture_to_attacked = false;
         st.current_move = Move::null();
         st.continuation_history = 0;
         st.continuation_correction_history = 0;
@@ -2193,14 +2237,12 @@ impl<V: Variant> Worker<V> {
             }
 
             // In Atomic a side that can explode the other king wins at once.
-            if V::ATOMIC {
-                let win = pos.atomic_winning_capture();
-                if win != Move::none() {
-                    if pv_node {
-                        self.pv_table.update(ply, win, false);
-                    }
-                    return mate_in(ply + 1);
+            if V::ATOMIC && pos.atomic_has_winning_capture() {
+                if pv_node {
+                    self.pv_table
+                        .update(ply, pos.atomic_winning_capture(), false);
                 }
+                return mate_in(ply + 1);
             }
         }
 
@@ -2249,14 +2291,25 @@ impl<V: Variant> Worker<V> {
             pv_node || (tt_hit && tt_data.is_pv)
         };
         let tt_capture = tt_data.mv != Move::none() && pos.capture_stage(tt_data.mv);
+        let antichess_forcing = V::ANTICHESS && pos.antichess_has_captures();
 
         // Step 5. Static evaluation of the position
         let mut unadjusted_static_eval = VALUE_NONE;
         let mut eval;
 
-        // Skip early pruning when in check
+        // Skip early pruning when in check, and in Antichess when captures are
+        // mandatory (its network is trained on quiet positions only).
         if self.stack[ss].in_check {
             eval = self.stack[ss - 2].static_eval;
+            self.stack[ss].static_eval = eval;
+        } else if antichess_forcing {
+            eval = if is_valid(self.stack[ss - 2].static_eval) {
+                self.stack[ss - 2].static_eval
+            } else if is_valid(self.stack[ss - 1].static_eval) {
+                -self.stack[ss - 1].static_eval
+            } else {
+                VALUE_ZERO
+            };
             self.stack[ss].static_eval = eval;
         } else if excluded_move != Move::none() {
             eval = self.stack[ss].static_eval;
@@ -2314,14 +2367,16 @@ impl<V: Variant> Worker<V> {
 
         // Hindsight adjustment of reductions based on static evaluation
         // difference
-        if prior_reduction >= 3 && !opponent_worsening {
-            depth += 1;
-        }
-        if prior_reduction >= 2
-            && depth >= 2
-            && self.stack[ss].static_eval + self.stack[ss - 1].static_eval > 166
-        {
-            depth -= 1;
+        if !antichess_forcing {
+            if prior_reduction >= 3 && !opponent_worsening {
+                depth += 1;
+            }
+            if prior_reduction >= 2
+                && depth >= 2
+                && self.stack[ss].static_eval + self.stack[ss - 1].static_eval > 166
+            {
+                depth -= 1;
+            }
         }
 
         // Step 6. At non-PV nodes we check for an early TT cutoff. Note that
@@ -2480,7 +2535,7 @@ impl<V: Variant> Worker<V> {
             }
         }
 
-        if !self.stack[ss].in_check {
+        if !self.stack[ss].in_check && !antichess_forcing {
             // Use static evaluation difference to improve quiet move ordering
             if prev_move.is_ok() && !self.stack[ss - 1].in_check && !prior_capture {
                 let eval_diff = (-(self.stack[ss - 1].static_eval + self.stack[ss].static_eval))
@@ -2498,13 +2553,10 @@ impl<V: Variant> Worker<V> {
                 }
             }
 
-            let antichess_forcing = V::ANTICHESS && pos.antichess_has_captures();
-
             // Step 8. Razoring
             // If eval is really low, skip search entirely and return the
             // qsearch value
-            if !antichess_forcing
-                && all_node
+            if all_node
                 && eval < alpha - atomic::futility_scaled::<V>(339 * depth)
                 && !self.seek_mate
             {
@@ -2516,14 +2568,12 @@ impl<V: Variant> Worker<V> {
             // NOT be tuned. In Atomic a blast check is a check: the static
             // evaluation does not bound a node where every continuation can
             // be answered by exploding our king.
-            if !antichess_forcing
-                && !self.stack[ss].tt_pv
+            if !self.stack[ss].tt_pv
                 && depth < if self.seek_mate { 6 } else { 19 }
                 && eval >= beta
                 && (tt_data.mv == Move::none() || tt_capture)
                 && !is_loss(beta)
                 && !is_win(eval)
-                && !(V::ATOMIC && pos.atomic_under_blast_threat())
             {
                 let mut futility_mult = (45 + depth * 4).min(87);
                 futility_mult -= 20 * (!self.stack[ss].tt_hit) as i32;
@@ -2534,15 +2584,15 @@ impl<V: Variant> Worker<V> {
                         / 1024
                     + correction_value.abs() / 187260;
 
-                if eval - futility_margin >= beta {
+                if eval - futility_margin >= beta && !(V::ATOMIC && pos.atomic_under_blast_threat())
+                {
                     return (702 * beta + 322 * eval) / 1024;
                 }
             }
 
             // Step 10. Null move search with verification search
             // In Antichess a side that must capture cannot pass.
-            if !antichess_forcing
-                && cut_node
+            if cut_node
                 && self.stack[ss].static_eval + 50 * self.stack[ss].prior_nmp_fail_high
                     >= beta - 14 * depth - 46 * improving as i32 + 368
                 && excluded_move == Move::none()
@@ -2601,14 +2651,7 @@ impl<V: Variant> Worker<V> {
             // Step 11. Internal iterative reductions
             // At sufficient depth, reduce depth for PV/Cut nodes without a
             // TTMove. (*Scaler) Making IIR more aggressive scales poorly.
-            // In Antichess a node with a forced capture keeps its depth, as
-            // in Fairy-Stockfish.
-            if !antichess_forcing
-                && !self.stack[ss].follow_pv
-                && !all_node
-                && depth >= 6
-                && tt_data.mv == Move::none()
-            {
+            if !self.stack[ss].follow_pv && !all_node && depth >= 6 && tt_data.mv == Move::none() {
                 depth -= 1;
             }
 
@@ -2728,8 +2771,7 @@ impl<V: Variant> Worker<V> {
 
         // In Antichess, a node's only capture is a forced move: it is
         // extended, as in Fairy-Stockfish, so that forced lines cost no depth.
-        let antichess_only_capture =
-            V::ANTICHESS && pos.antichess_has_captures() && MoveList::new::<ALL>(pos).len() == 1;
+        let antichess_only_capture = antichess_forcing && pos.antichess_has_single_capture();
 
         let mut value = best_value;
 
@@ -2824,11 +2866,10 @@ impl<V: Variant> Worker<V> {
 
                 if capture || gives_check {
                     if !V::ANTICHESS {
-                        let to_attacked = pos.threats_by(ALL_PIECES).has(mv.to_sq()) as usize;
                         let captured_piece = pos.piece_on(mv.to_sq());
-                        let capt_hist = self.hist.capture_history[moved_piece.idx()]
-                            [mv.to_sq().idx()][to_attacked][captured_piece.type_of().idx()]
-                        .get();
+                        let capt_hist = self.hist.capture_history
+                            [capture_entry_index(pos, mv, pos.threats_by(ALL_PIECES)) as usize]
+                            .get();
 
                         // Futility pruning for captures
                         if !gives_check
@@ -2968,7 +3009,10 @@ impl<V: Variant> Worker<V> {
                 else if value >= beta && !is_decisive(value) {
                     self.tt_move_history.update(-396 - 102 * depth);
 
-                    if !self.stack[ss].in_check && value > self.stack[ss].static_eval {
+                    if !self.stack[ss].in_check
+                        && !antichess_forcing
+                        && value > self.stack[ss].static_eval
+                    {
                         let bonus = ((value - self.stack[ss].static_eval) * 704 / 1024)
                             .clamp(-CORRECTION_HISTORY_LIMIT / 4, CORRECTION_HISTORY_LIMIT / 4);
                         self.update_correction_history(sh, pos, ss, 1098 * bonus / 1024);
@@ -3043,13 +3087,10 @@ impl<V: Variant> Worker<V> {
                 }
 
                 if capture {
-                    let captured = pos.captured_piece();
-                    self.stack[ss].stat_score = (973 * captured.value()
+                    self.stack[ss].stat_score = (973 * pos.captured_piece().value()
                         + 124
-                            * self.hist.capture_history[moved_piece.idx()][mv.to_sq().idx()]
-                                [self.stack[ss].capture_to_attacked as usize]
-                                [captured.type_of().idx()]
-                            .get())
+                            * self.hist.capture_history[self.stack[ss].capture_entry as usize]
+                                .get())
                         / 128;
                 } else {
                     let pt_idx = piece_to_index(moved_piece, mv.to_sq());
@@ -3151,7 +3192,7 @@ impl<V: Variant> Worker<V> {
                 // Extend 1-move PVs and moves from transposition table if we
                 // are about to dive into qsearch. Decisive score handling
                 // improves mate finding and retrograde analysis.
-                if (root_node && self.root_depth >= 2)
+                if root_node
                     || (mv == tt_data.mv
                         && ((is_valid(tt_data.value)
                             && is_decisive(tt_data.value)
@@ -3348,7 +3389,9 @@ impl<V: Variant> Worker<V> {
                 &quiets_searched,
                 &captures_searched,
                 depth
-                    + (!self.stack[ss].in_check && self.stack[ss].static_eval <= best_value) as i32,
+                    + (!self.stack[ss].in_check
+                        && !antichess_forcing
+                        && self.stack[ss].static_eval <= best_value) as i32,
                 tt_data.mv,
             );
             if !pv_node {
@@ -3363,8 +3406,9 @@ impl<V: Variant> Worker<V> {
             bonus_scale += (59 * depth).min(431);
             bonus_scale += 200 * (self.stack[ss - 1].move_count > 8) as i32;
             bonus_scale += 152
-                * (!self.stack[ss].in_check && best_value <= self.stack[ss].static_eval - 111)
-                    as i32;
+                * (!self.stack[ss].in_check
+                    && !antichess_forcing
+                    && best_value <= self.stack[ss].static_eval - 111) as i32;
             bonus_scale += 153
                 * (!self.stack[ss - 1].in_check
                     && best_value <= -self.stack[ss - 1].static_eval - 64) as i32;
@@ -3398,12 +3442,7 @@ impl<V: Variant> Worker<V> {
         else if prev_sq != Square::NONE {
             debug_assert!(prior_capture);
 
-            let captured_piece = pos.captured_piece();
-            debug_assert!(captured_piece != NO_PIECE);
-            let pc = self.prior_piece(pos, ss);
-            self.hist.capture_history[pc.idx()][prev_sq.idx()]
-                [self.stack[ss - 1].capture_to_attacked as usize][captured_piece.type_of().idx()]
-            .update(847);
+            self.hist.capture_history[self.stack[ss - 1].capture_entry as usize].update(847);
         }
 
         if pv_node {
@@ -3446,6 +3485,7 @@ impl<V: Variant> Worker<V> {
         // Adjust correction history if the best move is not a capture and
         // the error direction matches whether we are above/below bounds.
         if !self.stack[ss].in_check
+            && !antichess_forcing
             && !(best_move != Move::none() && pos.capture(best_move))
             && (best_value > self.stack[ss].static_eval) == (best_move != Move::none())
         {
@@ -3572,14 +3612,12 @@ impl<V: Variant> Worker<V> {
         }
 
         // In Atomic a side that can explode the other king wins at once.
-        if V::ATOMIC {
-            let win = pos.atomic_winning_capture();
-            if win != Move::none() {
-                if pv_node {
-                    self.pv_table.update(ply, win, false);
-                }
-                return mate_in(ply + 1);
+        if V::ATOMIC && pos.atomic_has_winning_capture() {
+            if pv_node {
+                self.pv_table
+                    .update(ply, pos.atomic_winning_capture(), false);
             }
+            return mate_in(ply + 1);
         }
 
         let antichess_captures = V::ANTICHESS && pos.antichess_has_captures();
@@ -3596,7 +3634,7 @@ impl<V: Variant> Worker<V> {
         let antichess_search = antichess_captures && self.antichess_qs_ply < ANTICHESS_QS_MAX_PLIES;
         let antichess_resolve = antichess_search
             && (self.antichess_qs_ply < ANTICHESS_QS_RESOLVED_PLIES
-                || MoveList::new::<ALL>(pos).len() == 1);
+                || pos.antichess_has_single_capture());
 
         debug_assert!((0..MAX_PLY).contains(&ply));
 
@@ -4018,7 +4056,6 @@ impl<V: Variant> Worker<V> {
         depth: Depth,
         tt_move: Move,
     ) {
-        let moved_piece = pos.moved_piece(best_move);
         let best_is_capture = pos.capture_stage(best_move);
         let threats = if best_is_capture || !captures_searched.is_empty() {
             pos.threats_by(ALL_PIECES)
@@ -4047,10 +4084,8 @@ impl<V: Variant> Worker<V> {
             }
         } else {
             // Increase stats for the best move in case it was a capture move
-            let captured_piece = pos.piece_on(best_move.to_sq()).type_of();
-            self.hist.capture_history[moved_piece.idx()][best_move.to_sq().idx()]
-                [threats.has(best_move.to_sq()) as usize][captured_piece.idx()]
-            .update(bonus * 1423 / 1024);
+            self.hist.capture_history[capture_entry_index(pos, best_move, threats) as usize]
+                .update(bonus * 1423 / 1024);
         }
 
         // Extra penalty for a quiet early move that was not a TT move in
@@ -4069,11 +4104,8 @@ impl<V: Variant> Worker<V> {
 
         // Decrease stats for all non-best capture moves
         for &mv in captures_searched {
-            let moved_piece = pos.moved_piece(mv);
-            let captured_piece = pos.piece_on(mv.to_sq()).type_of();
-            self.hist.capture_history[moved_piece.idx()][mv.to_sq().idx()]
-                [threats.has(mv.to_sq()) as usize][captured_piece.idx()]
-            .update(-malus * 1380 / 1024);
+            self.hist.capture_history[capture_entry_index(pos, mv, threats) as usize]
+                .update(-malus * 1380 / 1024);
         }
     }
 

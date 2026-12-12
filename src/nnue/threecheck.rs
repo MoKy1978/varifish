@@ -13,7 +13,7 @@ use std::mem::MaybeUninit;
 use crate::memory::LargePageBox;
 use crate::nnue::accumulator::{AccumulatorCaches, AccumulatorStack};
 use crate::nnue::architecture::{L1, NetworkArchitecture};
-use crate::nnue::common::{Aligned, OUTPUT_SCALE};
+use crate::nnue::common::Aligned;
 use crate::nnue::eval_file::NetworkFile;
 use crate::nnue::feature_transformer::FeatureTransformer;
 use crate::nnue::network::{
@@ -138,8 +138,7 @@ impl ThreeCheckNetwork {
             &mut transformed_features,
             &mut nnz_info,
         );
-        let positional = self.network[bucket].propagate(transformed_features, &nnz_info);
-        positional / OUTPUT_SCALE
+        self.network[bucket].propagate(transformed_features, &nnz_info)
     }
 
     /// Evaluates `pos` across every stored layer stack, for `eval`.
@@ -172,7 +171,7 @@ impl ThreeCheckNetwork {
         NnueEvalTrace {
             positional: std::array::from_fn(|bucket| {
                 if bucket < layer_stacks {
-                    self.network[bucket].propagate(transformed_features, &nnz_info) / OUTPUT_SCALE
+                    self.network[bucket].propagate(transformed_features, &nnz_info)
                 } else {
                     VALUE_ZERO
                 }

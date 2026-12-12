@@ -205,7 +205,17 @@ pub fn prefetch_low<T>(addr: *const T) {
         use std::arch::x86_64::{_MM_HINT_T2, _mm_prefetch};
         _mm_prefetch::<_MM_HINT_T2>(addr.cast());
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    // SAFETY: the instruction only hints the memory system. Apple silicon has
+    // no L3 cache, so target L2.
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl2keep, [{addr}]",
+            addr = in(reg) addr,
+            options(nostack, readonly, preserves_flags)
+        );
+    }
+    #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
     // SAFETY: the instruction only hints the memory system.
     unsafe {
         std::arch::asm!(

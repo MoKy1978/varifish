@@ -12,7 +12,6 @@ use crate::types::{SQUARE_NB, Square};
 pub const VERSION: u32 = 0x6A44_8AFA;
 
 // Constants used in evaluation value calculation
-pub const OUTPUT_SCALE: i32 = 16;
 pub const WEIGHT_SCALE_BITS: u32 = 6;
 pub const FT_MAX_VAL: i16 = 255;
 pub const HIDDEN_ONE_VAL: i32 = 128;

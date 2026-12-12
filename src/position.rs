@@ -2096,9 +2096,53 @@ impl<V: Variant> Position<V> {
     /// Pawnless with three pieces, or four with neither queens nor rooks.
     #[inline(always)]
     pub fn dtz_is_dtm(&self) -> bool {
+        if V::ANTICHESS {
+            return false;
+        }
         let all = self.count_both(ALL_PIECES);
         self.count_both(PAWN) == 0
             && (all == 3 || (all == 4 && self.pieces_pt2(QUEEN, ROOK).is_empty()))
+    }
+
+    /// Whether the side to move has a pseudo-legal capture (excluding en
+    /// passant, which callers check via `ep_square()`). May have false
+    /// positives for pinned pieces or illegal king captures, never false
+    /// negatives.
+    #[inline]
+    pub fn has_pseudo_capture(&self) -> bool {
+        let us = self.side_to_move;
+        let ours = self.pieces_c(us);
+        let enemies = self.pieces_c(!us);
+        if enemies.is_empty() || ours.is_empty() {
+            return false;
+        }
+        if (pawn_attacks_bb(us, self.pieces_cpt(us, PAWN)) & enemies).any() {
+            return true;
+        }
+        for sq in self.pieces_cpt(us, KNIGHT) {
+            if (pseudo_attacks(KNIGHT, sq) & enemies).any() {
+                return true;
+            }
+        }
+        let occupied = self.pieces();
+        for sq in ours & self.pieces_pt2(BISHOP, QUEEN) {
+            if (attacks_bb(BISHOP, sq, occupied) & enemies).any() {
+                return true;
+            }
+        }
+        for sq in ours & self.pieces_pt2(ROOK, QUEEN) {
+            if (attacks_bb(ROOK, sq, occupied) & enemies).any() {
+                return true;
+            }
+        }
+        if !V::ATOMIC {
+            for sq in self.pieces_cpt(us, KING) {
+                if (pseudo_attacks(KING, sq) & enemies).any() {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     #[inline(always)]

@@ -1,5 +1,7 @@
-//! The universal build's program, after Stockfish's `universal/entry_x86.cpp`
-//! and `entry_arm64.cpp`: it links one varifish library per ARCH, each
+//! The universal build's standalone program (compiled directly by the
+//! Makefile, not a module of `lib.rs`), after Stockfish's
+//! `universal/entry_x86.cpp` and `entry_arm64.cpp`: it links one varifish
+//! library per ARCH, each
 //! compiled with that ARCH's instructions, and runs the `main` of the fastest
 //! one the processor has, chosen once as it starts, so the search runs that
 //! build's own code. The Makefile builds it (`make build

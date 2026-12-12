@@ -11,6 +11,8 @@
 
 #[cfg(use_neon)]
 use std::arch::aarch64::*;
+#[cfg(use_simd128)]
+use std::arch::wasm32::*;
 #[cfg(all(use_sse2, not(use_avx2)))]
 use std::arch::x86_64::*;
 
@@ -93,7 +95,24 @@ impl<const IN: usize, const W: i32> ClippedReLU<IN, W> {
             num_chunks * 16
         };
 
-        #[cfg(not(any(use_neon, use_sse2)))]
+        #[cfg(use_simd128)]
+        // SAFETY: the chunks of 16 are within IN.
+        let start = unsafe {
+            const { assert!(W >= 1 && W <= 8) };
+            let num_chunks = IN / 16;
+            for i in 0..num_chunks {
+                let at = |j: usize| v128_load(input.as_ptr().add(16 * i + 4 * j).cast());
+                let w0 = u16x8_shr(u16x8_narrow_i32x4(at(0), at(1)), W as u32);
+                let w1 = u16x8_shr(u16x8_narrow_i32x4(at(2), at(3)), W as u32);
+                v128_store(
+                    output.as_mut_ptr().add(16 * i).cast(),
+                    i8x16_narrow_i16x8(w0, w1),
+                );
+            }
+            num_chunks * 16
+        };
+
+        #[cfg(not(any(use_neon, use_simd128, use_sse2)))]
         let start = 0;
 
         for i in start..IN {

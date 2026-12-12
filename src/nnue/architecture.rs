@@ -7,8 +7,7 @@
 //! AUTHORS), under the GNU General Public License, version 3 or later.
 
 use super::common::{
-    Aligned, HIDDEN_ONE_VAL, MAX_SIMD_WIDTH, OUTPUT_SCALE, Reader, WEIGHT_SCALE_BITS,
-    ceil_to_multiple,
+    Aligned, HIDDEN_ONE_VAL, MAX_SIMD_WIDTH, Reader, WEIGHT_SCALE_BITS, ceil_to_multiple,
 };
 use super::layers::affine_transform::AffineTransform;
 use super::layers::affine_transform_sparse_input::AffineTransformSparseInput;
@@ -133,7 +132,8 @@ impl NetworkArchitecture {
             }
         }
 
-        self.fc_1.propagate(&concat_buffer.0, &mut fc_1_out.0);
+        self.fc_1
+            .propagate(&concat_buffer.0[..FC_0_OUTPUTS * 2], &mut fc_1_out.0);
         {
             let rest = &mut concat_buffer.0[FC_0_OUTPUTS * 2..];
             let (squared, rest) = rest.split_first_chunk_mut().unwrap();
@@ -155,9 +155,9 @@ impl NetworkArchitecture {
         fwd_out += skip_0;
 
         // fwd_out is such that 1.0 is equal to HiddenOneVal*(1<<WeightScaleBits)*2
-        // in quantized form, but we want 1.0 to be equal to 600*OutputScale.
+        // in quantized form, but we want 1.0 to be equal to 600.
         // To make overflow impossible we cast to i64.
-        const MULTIPLIER: i64 = 600 * OUTPUT_SCALE as i64;
+        const MULTIPLIER: i64 = 600;
         const DENOMINATOR: i64 = HIDDEN_ONE_VAL as i64 * (1i64 << WEIGHT_SCALE_BITS) * 2;
 
         ((i64::from(fwd_out) * MULTIPLIER) / DENOMINATOR) as i32

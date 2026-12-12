@@ -254,19 +254,6 @@ mod platform {
         unsafe { _mm_storeu_si128(a.cast(), b) }
     }
 
-    /// Loads 8 i8 values, widened to i16 by interleaving each with a byte of
-    /// its sign, for SSE2 alone: with SSSE3, the weights widen in pairs.
-    /// Credit: Yoshie2000
-    #[cfg(not(use_ssse3))]
-    #[inline(always)]
-    pub unsafe fn vec_load_convert_8_16(a: *const i8) -> VecT {
-        unsafe {
-            let v8 = _mm_loadl_epi64(a.cast());
-            let sign = _mm_cmpgt_epi8(_mm_setzero_si128(), v8);
-            _mm_unpacklo_epi8(v8, sign)
-        }
-    }
-
     #[inline(always)]
     pub fn vec_add_16(a: VecT, b: VecT) -> VecT {
         unsafe { _mm_add_epi16(a, b) }
@@ -324,13 +311,11 @@ mod platform {
         unsafe { _mm_set1_epi8(a) }
     }
 
-    #[cfg(use_ssse3)]
     #[inline(always)]
     pub fn vec_unpacklo_8(a: VecT, b: VecT) -> VecT {
         unsafe { _mm_unpacklo_epi8(a, b) }
     }
 
-    #[cfg(use_ssse3)]
     #[inline(always)]
     pub fn vec_unpackhi_8(a: VecT, b: VecT) -> VecT {
         unsafe { _mm_unpackhi_epi8(a, b) }

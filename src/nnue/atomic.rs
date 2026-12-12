@@ -28,7 +28,7 @@ pub use crate::nnue::feature_transformer::{PSQ_DIMENSIONS, THREAT_AND_PP_DIMENSI
 /// The network varifish's Atomic evaluates with by default, its own, in
 /// Stockfish's design, which is not embedded; named `atomic-` and the start
 /// of its SHA-256, as Stockfish names its networks
-pub const EVAL_FILE_DEFAULT_NAME: &str = "atomic-b0d279b9e021.nnue";
+pub const EVAL_FILE_DEFAULT_NAME: &str = "atomic-0a724ee71c74.nnue";
 
 /// What sets the features of Atomic's networks apart from chess's: "Atom"
 pub const ATOMIC_HASH: u32 = 0x4174_6F6D;
@@ -122,6 +122,29 @@ impl MoveRecord for AtomicRecord {
         &self.dirties.dirty_piece
     }
 
+    #[inline(always)]
+    fn undo_move_pieces(&self, pieces: &mut [Piece; SQUARE_NB], piece_bb: &mut Bitboard) {
+        let dp = &self.dirties.dirty_piece;
+        if dp.to != Square::NONE {
+            pieces[dp.to.idx()] = NO_PIECE;
+            *piece_bb &= !square_bb(dp.to);
+        }
+        if dp.add_sq != Square::NONE {
+            pieces[dp.add_sq.idx()] = NO_PIECE;
+            *piece_bb &= !square_bb(dp.add_sq);
+        }
+        if dp.remove_sq != Square::NONE {
+            pieces[dp.remove_sq.idx()] = dp.remove_pc;
+            *piece_bb |= square_bb(dp.remove_sq);
+        }
+        pieces[dp.from.idx()] = dp.pc;
+        *piece_bb |= square_bb(dp.from);
+        for (pc, sq) in self.dirties.blast.iter() {
+            pieces[sq.idx()] = pc;
+            *piece_bb |= square_bb(sq);
+        }
+    }
+
     /// A move of the perspective's king, which also covers the threats,
     /// whose features change only when the king crosses the center, its
     /// king captured or exploded, or a change of its piece-square block.
@@ -191,15 +214,20 @@ impl MoveRecord for AtomicRecord {
             prefetch_base,
             prefetch_stride,
         );
-        pp_3wide::append_changed_indices(
-            perspective,
-            ksq,
-            &self.pawn_pairs(),
-            removed,
-            added,
-            prefetch_base,
-            prefetch_stride,
-        );
+        let dp = &self.dirties.dirty_piece;
+        if dp.pc.type_of() == PAWN
+            || (dp.remove_sq != Square::NONE && dp.remove_pc.type_of() == PAWN)
+        {
+            pp_3wide::append_changed_indices(
+                perspective,
+                ksq,
+                &self.pawn_pairs(),
+                removed,
+                added,
+                prefetch_base,
+                prefetch_stride,
+            );
+        }
     }
 
     #[inline(always)]
@@ -225,17 +253,22 @@ impl MoveRecord for AtomicRecord {
             prefetch_base,
             prefetch_stride,
         );
-        pp_3wide::append_changed_indices_both(
-            white_ksq,
-            black_ksq,
-            &self.pawn_pairs(),
-            white_removed,
-            white_added,
-            black_removed,
-            black_added,
-            prefetch_base,
-            prefetch_stride,
-        );
+        let dp = &self.dirties.dirty_piece;
+        if dp.pc.type_of() == PAWN
+            || (dp.remove_sq != Square::NONE && dp.remove_pc.type_of() == PAWN)
+        {
+            pp_3wide::append_changed_indices_both(
+                white_ksq,
+                black_ksq,
+                &self.pawn_pairs(),
+                white_removed,
+                white_added,
+                black_removed,
+                black_added,
+                prefetch_base,
+                prefetch_stride,
+            );
+        }
     }
 }
 
@@ -522,6 +555,55 @@ mod tests {
         lines_update_both_sides(&PAWN_LINES);
     }
 
+    /// Delayed evaluations across queen/rook blasts (block changes), castling
+    /// and uncomputed predecessors exercise `try_hybrid_update` with Atomic's
+    /// blast undo and match from-scratch sums.
+    #[test]
+    fn delayed_hybrid_updates_match_sums_from_scratch() {
+        let mut rng = Prng::new(20261211);
+        let network = random_network(&mut rng);
+        let ft = &network.feature_transformer;
+        let mut caches = AccumulatorCaches::new(&network);
+        let mut stack = AtomicAccumulators::new();
+
+        for (fen, line) in KING_AND_BLAST_LINES {
+            for skip in [1usize, 2, 3] {
+                let mut pos = Position::<Atomic>::from_fen(fen, false).unwrap();
+                stack.reset();
+                stack.evaluate(&pos, ft, &mut caches);
+                for (step, uci) in line.split(' ').enumerate() {
+                    let m = crate::uci::to_move(&pos, uci);
+                    assert!(m != Move::none(), "{uci} in {}", pos.fen());
+                    let gives_check = pos.gives_check(m);
+                    pos.do_move(m, gives_check, stack.push(&pos));
+                    assert!(evaluable(&pos), "{uci} in {}", pos.fen());
+                    if (step + 1).is_multiple_of(skip) {
+                        stack.evaluate(&pos, ft, &mut caches);
+                        for perspective in [WHITE, BLACK] {
+                            assert!(
+                                stack.latest().accumulation[perspective.idx()]
+                                    == summed(ft, &pos, perspective),
+                                "skip={skip} {} after {uci} in {}",
+                                ["white", "black"][perspective.idx()],
+                                pos.fen()
+                            );
+                        }
+                    }
+                }
+                stack.evaluate(&pos, ft, &mut caches);
+                for perspective in [WHITE, BLACK] {
+                    assert!(
+                        stack.latest().accumulation[perspective.idx()]
+                            == summed(ft, &pos, perspective),
+                        "final skip={skip} {} in {}",
+                        ["white", "black"][perspective.idx()],
+                        pos.fen()
+                    );
+                }
+            }
+        }
+    }
+
     /// Caches cleared for another network forget the pawn pairs' sums of the
     /// one before, which the same pawns would otherwise reuse.
     #[test]
@@ -664,9 +746,10 @@ mod tests {
                 }
             }
         }
-        // Blasts that change many threats were among the moves: 38 at most
-        // in these walks, far below the list's bound.
-        assert!(most > 30, "at most {most} threats changed");
+        // Blasts that change many threats were among the moves: 26 at most
+        // in these walks once batch removal skips canceled intermediate
+        // slider threats (38 before), far below the list's bound.
+        assert!(most > 20, "at most {most} threats changed");
         assert!(pawn_moves.iter().all(|&n| n > 100), "{pawn_moves:?}");
     }
 

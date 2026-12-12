@@ -125,7 +125,7 @@ pub fn generate<const T: GenType, V: Variant>(pos: &Position<V>, moves: &mut Mov
 /// Crazyhouse, whose drops add more.
 #[inline(always)]
 #[cfg_attr(not(use_avx512icl), allow(clippy::extra_unused_type_parameters))]
-fn splat_pawn_moves<V: Variant>(moves: &mut Moves, to_bb: Bitboard, offset: Direction) {
+pub(crate) fn splat_pawn_moves<V: Variant>(moves: &mut Moves, to_bb: Bitboard, offset: Direction) {
     #[cfg(use_avx512icl)]
     {
         use std::arch::x86_64::*;
@@ -160,7 +160,7 @@ fn splat_pawn_moves<V: Variant>(moves: &mut Moves, to_bb: Bitboard, offset: Dire
 /// The moves from `from` to the squares of `to_bb`, with Ice Lake's AVX-512
 /// in one vector store, as for pawns.
 #[inline(always)]
-fn splat_moves(moves: &mut Moves, from: Square, to_bb: Bitboard) {
+pub(crate) fn splat_moves(moves: &mut Moves, from: Square, to_bb: Bitboard) {
     #[cfg(use_avx512icl)]
     {
         use std::arch::x86_64::*;

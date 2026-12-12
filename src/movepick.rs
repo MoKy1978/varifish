@@ -10,7 +10,8 @@ use std::mem::MaybeUninit;
 
 use crate::bitboard::Bitboard;
 use crate::history::{
-    LOW_PLY_HISTORY_SIZE, PieceToHistory, SharedHistories, WorkerHistories, piece_to_index,
+    LOW_PLY_HISTORY_SIZE, PieceToHistory, SharedHistories, WorkerHistories, capture_entry_index,
+    piece_to_index,
 };
 use crate::movegen::{CAPTURES, EVASIONS, GenType, MOVE_LIST_SIZE, MoveList, QUIETS};
 use crate::position::Position;
@@ -390,12 +391,21 @@ impl<'a> MovePicker<'a> {
 
         let mut threat_by_lesser = [Bitboard::EMPTY; PIECE_TYPE_NB];
         if T == QUIETS && !V::ANTICHESS {
+            // In Atomic, squares next to the opponent's king are immune to
+            // enemy captures, since capturing there explodes their own king.
+            let vulnerable = if V::ATOMIC {
+                !pos.threats_by(KING)
+            } else {
+                !Bitboard::EMPTY
+            };
             threat_by_lesser[PAWN.idx()] = Bitboard::EMPTY;
-            threat_by_lesser[KNIGHT.idx()] = pos.threats_by(PAWN);
+            threat_by_lesser[KNIGHT.idx()] = pos.threats_by(PAWN) & vulnerable;
             threat_by_lesser[BISHOP.idx()] = threat_by_lesser[KNIGHT.idx()];
-            threat_by_lesser[ROOK.idx()] =
-                pos.threats_by(KNIGHT) | pos.threats_by(BISHOP) | threat_by_lesser[KNIGHT.idx()];
-            threat_by_lesser[QUEEN.idx()] = pos.threats_by(ROOK) | threat_by_lesser[ROOK.idx()];
+            threat_by_lesser[ROOK.idx()] = ((pos.threats_by(KNIGHT) | pos.threats_by(BISHOP))
+                & vulnerable)
+                | threat_by_lesser[KNIGHT.idx()];
+            threat_by_lesser[QUEEN.idx()] =
+                (pos.threats_by(ROOK) & vulnerable) | threat_by_lesser[ROOK.idx()];
             threat_by_lesser[KING.idx()] = Bitboard::EMPTY;
         }
 
@@ -434,21 +444,14 @@ impl<'a> MovePicker<'a> {
             let captured_piece = pos.piece_on(to);
 
             let value = if T == CAPTURES {
-                let to_attacked = threats.has(to) as usize;
+                let capt_hist =
+                    h.capture_history[capture_entry_index(pos, m, threats) as usize].get();
                 if V::ANTICHESS {
-                    h.capture_history[pc.idx()][to.idx()][to_attacked]
-                        [captured_piece.type_of().idx()]
-                    .get()
+                    capt_hist
                 } else if V::ATOMIC {
-                    h.capture_history[pc.idx()][to.idx()][to_attacked]
-                        [captured_piece.type_of().idx()]
-                    .get()
-                        + 7 * blast_value(m)
+                    capt_hist + 7 * blast_value(m)
                 } else {
-                    h.capture_history[pc.idx()][to.idx()][to_attacked]
-                        [captured_piece.type_of().idx()]
-                    .get()
-                        + 7 * captured_piece.value()
+                    capt_hist + 7 * captured_piece.value()
                 }
             } else if T == QUIETS {
                 // histories
@@ -701,6 +704,100 @@ mod tests {
         let pos = Position::<Chess>::from_fen(fen, false).unwrap();
         let mut mp = MovePicker::new(&pos, Move::none(), DEPTH_QS, ch, 0);
         assert_eq!(move_to_uci(mp.next_move(&pos, &h, &shared), false), "g2b7");
+    }
+
+    #[test]
+    fn atomic_quiets_ignore_lesser_threats_next_to_enemy_king() {
+        // Black's pawn on e7 attacks d6 and f6; f6 is adjacent to Black's king
+        // on g7, so in Atomic Black cannot capture there and Rf6 is not
+        // penalized into bad quiets, whereas Rd6 still is.
+        let fen = "8/4p1k1/2R5/8/8/8/8/4K3 w - - 0 1";
+        let shared = SharedHistories::new(1);
+        let h = WorkerHistories::new();
+        let ch = [shared.continuation(0); 6];
+
+        let score_of = |pos_atomic: bool, uci: &str| -> i32 {
+            if pos_atomic {
+                let pos = Position::<Atomic>::from_fen(fen, false).unwrap();
+                let mut mp = MovePicker::new(&pos, Move::none(), 4, ch, 0);
+                let ml = MoveList::new::<QUIETS>(&pos);
+                let end = mp.score::<QUIETS, Atomic>(&ml, &pos, &h, &shared);
+                mp.slice_mut(0, end)
+                    .iter()
+                    .find(|em| move_to_uci(em.mv, false) == uci)
+                    .unwrap()
+                    .value
+            } else {
+                let pos = Position::<Chess>::from_fen(fen, false).unwrap();
+                let mut mp = MovePicker::new(&pos, Move::none(), 4, ch, 0);
+                let ml = MoveList::new::<QUIETS>(&pos);
+                let end = mp.score::<QUIETS, Chess>(&ml, &pos, &h, &shared);
+                mp.slice_mut(0, end)
+                    .iter()
+                    .find(|em| move_to_uci(em.mv, false) == uci)
+                    .unwrap()
+                    .value
+            }
+        };
+
+        assert_eq!(score_of(true, "c6f6"), 0);
+        assert_eq!(score_of(true, "c6d6"), -20 * PIECE_VALUE[ROOK.idx()]);
+        assert_eq!(score_of(false, "c6f6"), -20 * PIECE_VALUE[ROOK.idx()]);
+        assert_eq!(score_of(false, "c6d6"), -20 * PIECE_VALUE[ROOK.idx()]);
+
+        // Escaping a minor-attacked square next to Black's king (f6, next to g7)
+        // must not earn a false rook-escape bonus in Atomic, while Chess keeps it.
+        let escape_fen = "8/6k1/5R2/8/4n3/8/8/4K3 w - - 0 1";
+        let pos_a = Position::<Atomic>::from_fen(escape_fen, false).unwrap();
+        let mut mp_a = MovePicker::new(&pos_a, Move::none(), 4, ch, 0);
+        let ml_a = MoveList::new::<QUIETS>(&pos_a);
+        let end_a = mp_a.score::<QUIETS, Atomic>(&ml_a, &pos_a, &h, &shared);
+        let r_a = mp_a
+            .slice_mut(0, end_a)
+            .iter()
+            .find(|em| move_to_uci(em.mv, false) == "f6f5")
+            .unwrap()
+            .value;
+        assert_eq!(r_a, 0);
+
+        let pos_c = Position::<Chess>::from_fen(escape_fen, false).unwrap();
+        let mut mp_c = MovePicker::new(&pos_c, Move::none(), 4, ch, 0);
+        let ml_c = MoveList::new::<QUIETS>(&pos_c);
+        let end_c = mp_c.score::<QUIETS, Chess>(&ml_c, &pos_c, &h, &shared);
+        let r_c = mp_c
+            .slice_mut(0, end_c)
+            .iter()
+            .find(|em| move_to_uci(em.mv, false) == "f6f5")
+            .unwrap()
+            .value;
+        assert_eq!(r_c, 20 * PIECE_VALUE[ROOK.idx()]);
+
+        // Moving a queen onto a rook-attacked square next to Black's king (f6,
+        // next to g7) must not take the -20 * QUEEN_VALUE penalty in Atomic.
+        let queen_fen = "8/6k1/2Q5/8/8/8/5r2/K7 w - - 0 1";
+        let pos_qa = Position::<Atomic>::from_fen(queen_fen, false).unwrap();
+        let mut mp_qa = MovePicker::new(&pos_qa, Move::none(), 4, ch, 0);
+        let ml_qa = MoveList::new::<QUIETS>(&pos_qa);
+        let end_qa = mp_qa.score::<QUIETS, Atomic>(&ml_qa, &pos_qa, &h, &shared);
+        let q_a = mp_qa
+            .slice_mut(0, end_qa)
+            .iter()
+            .find(|em| move_to_uci(em.mv, false) == "c6f6")
+            .unwrap()
+            .value;
+        assert_eq!(q_a, 16384);
+
+        let pos_qc = Position::<Chess>::from_fen(queen_fen, false).unwrap();
+        let mut mp_qc = MovePicker::new(&pos_qc, Move::none(), 4, ch, 0);
+        let ml_qc = MoveList::new::<QUIETS>(&pos_qc);
+        let end_qc = mp_qc.score::<QUIETS, Chess>(&ml_qc, &pos_qc, &h, &shared);
+        let q_c = mp_qc
+            .slice_mut(0, end_qc)
+            .iter()
+            .find(|em| move_to_uci(em.mv, false) == "c6f6")
+            .unwrap()
+            .value;
+        assert_eq!(q_c, -20 * PIECE_VALUE[QUEEN.idx()]);
     }
 
     fn ext(values: &[i32]) -> Vec<ExtMove> {

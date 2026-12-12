@@ -11,6 +11,8 @@
 
 #[cfg(use_neon)]
 use std::arch::aarch64::*;
+#[cfg(use_simd128)]
+use std::arch::wasm32::*;
 #[cfg(use_sse2)]
 use std::arch::x86_64::*;
 
@@ -166,7 +168,33 @@ impl<const IN: usize, const W: i32> SqrClippedReLU<IN, W> {
             num_chunks * 16
         };
 
-        #[cfg(not(any(use_neon, all(use_sse2, not(use_avx2)))))]
+        #[cfg(use_simd128)]
+        // SAFETY: the chunks of 16 are within IN.
+        let start = unsafe {
+            const { assert!(W >= 0 && W <= 8) };
+            let num_chunks = IN / 16;
+            let shift = (2 * W + 7) as u32;
+            for i in 0..num_chunks {
+                let at = |j: usize| v128_load(input.as_ptr().add(16 * i + 4 * j).cast());
+                let w0 = i16x8_narrow_i32x4(at(0), at(1));
+                let w1 = i16x8_narrow_i32x4(at(2), at(3));
+                let sq0 = i16x8_narrow_i32x4(
+                    u32x4_shr(i32x4_extmul_low_i16x8(w0, w0), shift),
+                    u32x4_shr(i32x4_extmul_high_i16x8(w0, w0), shift),
+                );
+                let sq1 = i16x8_narrow_i32x4(
+                    u32x4_shr(i32x4_extmul_low_i16x8(w1, w1), shift),
+                    u32x4_shr(i32x4_extmul_high_i16x8(w1, w1), shift),
+                );
+                v128_store(
+                    output.as_mut_ptr().add(16 * i).cast(),
+                    i8x16_narrow_i16x8(sq0, sq1),
+                );
+            }
+            num_chunks * 16
+        };
+
+        #[cfg(not(any(use_neon, use_simd128, all(use_sse2, not(use_avx2)))))]
         let start = 0;
 
         for i in start..IN {

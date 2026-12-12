@@ -49,9 +49,14 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
     #[cfg(sparse_input)]
     const NUM_ACCUMS: usize = OUT / OUTPUT_SIMD_WIDTH;
     // If we're using high-latency dot product instructions, split the
-    // accumulators into separate dependency chains and merge at the end
+    // accumulators into separate dependency chains and merge at the end.
+    // On Apple silicon, `sdot` has low latency and wide out-of-order issue,
+    // so a single chain avoids remainder branches and extra register merges.
     #[cfg(sparse_input)]
-    const NUM_REGS: usize = if cfg!(any(all(use_vnni, use_avx512), use_neon_dotprod)) {
+    const NUM_REGS: usize = if cfg!(any(
+        all(use_vnni, use_avx512),
+        all(use_neon_dotprod, not(target_os = "macos"))
+    )) {
         3 * Self::NUM_ACCUMS
     } else {
         Self::NUM_ACCUMS
@@ -145,6 +150,7 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
 
             // the columns of weights, OUT for each chunk of four inputs
             let weights = self.weights.0.as_ptr();
+            #[cfg(any(use_avx512, not(record_nnz)))]
             let column = |i: usize| weights.add(i * OUT * Self::CHUNK_SIZE);
 
             #[cfg(use_avx512)]
@@ -206,19 +212,21 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
                     let base = k * 64;
 
                     let base_addr = input.as_ptr().add(base * 4);
+                    let weights_base = weights.add(base * OUT * Self::CHUNK_SIZE);
                     let input_at = |i: usize| vec_load_32(base_addr.add(i * 4));
+                    let col_at = |i: usize| weights_base.add(i * OUT * Self::CHUNK_SIZE);
                     let pop_lsb = |bits: &mut u64| {
                         let i = crate::bitboard::lowest_bit(*bits) as usize;
                         *bits &= *bits - 1;
                         i
                     };
 
-                    #[cfg(use_neon_dotprod)]
+                    #[cfg(all(use_neon_dotprod, not(target_os = "macos")))]
                     while bits != 0 {
                         let i0 = pop_lsb(&mut bits);
                         if bits == 0 {
                             let in0 = input_at(i0);
-                            let col0 = column(base + i0);
+                            let col0 = col_at(i0);
                             for l in 0..Self::NUM_ACCUMS {
                                 vec_add_dpbusd_32(
                                     &mut acc[l],
@@ -232,7 +240,7 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
                         let i1 = pop_lsb(&mut bits);
                         if bits == 0 {
                             let (in0, in1) = (input_at(i0), input_at(i1));
-                            let (col0, col1) = (column(base + i0), column(base + i1));
+                            let (col0, col1) = (col_at(i0), col_at(i1));
                             for l in 0..Self::NUM_ACCUMS {
                                 vec_add_dpbusd_32(
                                     &mut acc[l],
@@ -250,8 +258,7 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
 
                         let i2 = pop_lsb(&mut bits);
                         let (in0, in1, in2) = (input_at(i0), input_at(i1), input_at(i2));
-                        let (col0, col1, col2) =
-                            (column(base + i0), column(base + i1), column(base + i2));
+                        let (col0, col1, col2) = (col_at(i0), col_at(i1), col_at(i2));
                         for l in 0..Self::NUM_ACCUMS {
                             vec_add_dpbusd_32(&mut acc[l], in0, vec_load_in(col0.add(l * IN_VEC)));
                             vec_add_dpbusd_32(
@@ -277,7 +284,7 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
                         let inputs = u16x8_extend_low_u8x16(input_at(i));
                         let first = i32x4_shuffle::<0, 0, 0, 0>(inputs, inputs);
                         let last = i32x4_shuffle::<1, 1, 1, 1>(inputs, inputs);
-                        let col = column(base + i);
+                        let col = col_at(i);
                         for l in 0..Self::NUM_ACCUMS {
                             let weights = col.add(l * IN_VEC);
                             let sum = i32x4_add(
@@ -288,18 +295,21 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
                         }
                     }
 
-                    #[cfg(not(any(use_neon_dotprod, widening_dot)))]
+                    #[cfg(not(any(
+                        all(use_neon_dotprod, not(target_os = "macos")),
+                        widening_dot
+                    )))]
                     while bits != 0 {
                         let i = pop_lsb(&mut bits);
                         let in0 = input_at(i);
-                        let col = column(base + i);
+                        let col = col_at(i);
                         for l in 0..Self::NUM_ACCUMS {
                             vec_add_dpbusd_32(&mut acc[l], in0, vec_load_in(col.add(l * IN_VEC)));
                         }
                     }
                 }
 
-                #[cfg(use_neon_dotprod)]
+                #[cfg(all(use_neon_dotprod, not(target_os = "macos")))]
                 for l in 0..Self::NUM_ACCUMS {
                     acc[l] = vec_add_32(
                         vec_add_32(acc[l], acc[l + Self::NUM_ACCUMS]),

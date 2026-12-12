@@ -1,12 +1,16 @@
 //! Syzygy endgame tablebases: the WDL tables that the search probes and the
 //! DTZ tables that rank the moves at the root. Each variant reads its own
-//! tables: chess the .rtbw and .rtbz files, and Atomic the .atbw and .atbz
-//! files, in which the kings may stand next to each other and a capture may
-//! explode a king.
+//! tables: chess the .rtbw and .rtbz files, Atomic the .atbw and .atbz files
+//! (in which kings may stand next to each other and a capture may explode a
+//! king), and Antichess the .gtbw/.stbw and .gtbz/.stbz files (in which
+//! captures are compulsory, kings are ordinary pieces, and losing all pieces
+//! or being stalemated wins).
 //!
 //! A translation into Rust, modified for varifish in 2026, of Stockfish's
 //! `syzygy/tbprobe.h` and `.cpp`, with the Atomic changes of
-//! Atomic-Stockfish's (https://github.com/Belzedar94/Atomic-Stockfish):
+//! Atomic-Stockfish's (https://github.com/Belzedar94/Atomic-Stockfish) and the
+//! Antichess encodings of Fairy-Stockfish / `shakmaty-syzygy` (Niklas Fiekas,
+//! GPL-3.0-or-later):
 //! Stockfish, a UCI chess playing engine derived from Glaurung 2.1, Copyright
 //! (C) 2004-2026 The Stockfish developers (see AUTHORS), under the GNU
 //! General Public License, version 3 or later.
@@ -18,6 +22,7 @@
 //! missing one.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fs::File;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -34,46 +39,76 @@ use crate::variant::{Antichess, Atomic, Chess, Crazyhouse, ThreeCheck, Variant, 
 pub struct SyzygyFormat {
     /// The suffixes of the WDL and the DTZ files
     pub suffixes: [&'static str; 2],
+    /// Alternate suffixes for pawnless tables (Antichess `.stbw`/`.stbz`)
+    pub pawnless_suffixes: Option<[&'static str; 2]>,
     /// The first bytes of the WDL and the DTZ files
     pub magics: [[u8; 4]; 2],
+    /// Alternate magic bytes for pawnless tables (Antichess `.stbw`/`.stbz`)
+    pub pawnless_magics: Option<[[u8; 4]; 2]>,
     /// The most pieces of a table
     pub max_pieces: usize,
     /// Whether the kings may stand next to each other, which places the
     /// kings of a table without other unique pieces in 518 ways, rather
     /// than chess's 462.
     pub connected_kings: bool,
+    /// Whether every non-terminal position has exactly one king per side.
+    pub one_king: bool,
+    /// Whether captures are compulsory (Antichess).
+    pub captures_compulsory: bool,
 }
 
 /// Chess's tables, of up to 7 pieces
 pub const CHESS: SyzygyFormat = SyzygyFormat {
     suffixes: [".rtbw", ".rtbz"],
+    pawnless_suffixes: None,
     magics: [[0x71, 0xE8, 0x23, 0x5D], [0xD7, 0x66, 0x0C, 0xA5]],
+    pawnless_magics: None,
     max_pieces: 7,
     connected_kings: false,
+    one_king: true,
+    captures_compulsory: false,
 };
 
 /// Atomic's tables, of up to 6 pieces, which are all that were published:
 /// a 7-piece Atomic format would place the kings differently.
 pub const ATOMIC: SyzygyFormat = SyzygyFormat {
     suffixes: [".atbw", ".atbz"],
+    pawnless_suffixes: None,
     magics: [[0x55, 0x8D, 0xA4, 0x49], [0x91, 0xA9, 0x5E, 0xEB]],
+    pawnless_magics: None,
     max_pieces: 6,
     connected_kings: true,
+    one_king: true,
+    captures_compulsory: false,
 };
 
 /// Three-check has no Syzygy tablebases.
 pub const THREE_CHECK: SyzygyFormat = SyzygyFormat {
     suffixes: ["", ""],
+    pawnless_suffixes: None,
     magics: [[0; 4]; 2],
+    pawnless_magics: None,
     max_pieces: 0,
     connected_kings: false,
+    one_king: true,
+    captures_compulsory: false,
 };
 
 /// Crazyhouse has no Syzygy tablebases.
 pub const CRAZYHOUSE: SyzygyFormat = THREE_CHECK;
 
-/// Antichess tablebases are not yet wired into varifish's Syzygy prober.
-pub const ANTICHESS: SyzygyFormat = THREE_CHECK;
+/// Antichess's tables, of up to 6 pieces: giveaway (`.gtbw`/`.gtbz`, pawned or
+/// pawnless) and suicide (`.stbw`/`.stbz`, pawnless).
+pub const ANTICHESS: SyzygyFormat = SyzygyFormat {
+    suffixes: [".gtbw", ".gtbz"],
+    pawnless_suffixes: Some([".stbw", ".stbz"]),
+    magics: [[0xBC, 0x55, 0xBC, 0x21], [0xD6, 0xF5, 0x1B, 0x50]],
+    pawnless_magics: Some([[0x7B, 0xF6, 0x93, 0x15], [0xE4, 0xCF, 0xE7, 0x23]]),
+    max_pieces: 6,
+    connected_kings: true,
+    one_king: false,
+    captures_compulsory: true,
+};
 
 /// The most pieces of the tables of any variant
 const TBPIECES: usize = 7;
@@ -92,6 +127,14 @@ pub const WDL_DRAW: WdlScore = 0;
 pub const WDL_CURSED_WIN: WdlScore = 1;
 /// Win
 pub const WDL_WIN: WdlScore = 2;
+
+/// Internal probing state for compulsory-capture variants (Antichess).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AntiState {
+    Normal,
+    ZeroingBestMove,
+    Threat,
+}
 
 /// Possible states after a probing operation
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +177,28 @@ impl Default for SyzygyOptions {
     }
 }
 
+/// Whether every legal move from a quiet losing Antichess position either
+/// zeroes (pawn move) or leaves the opponent stalemated, so its true DTZ is
+/// -1 ply even when `.gtbz` stores a don't-care / `SINGLE_VALUE` value.
+fn is_antichess_loss_in_one<V: Variant>(pos: &mut Position<V>) -> bool {
+    if !pos.pieces_pt(PAWN).any() {
+        return false;
+    }
+    let mut scratch = V::Dirties::default();
+    for &m in &MoveList::new::<ALL>(pos) {
+        if pos.capture(m) || pos.moved_piece(m).type_of() == PAWN {
+            continue;
+        }
+        pos.make_move(m, &mut scratch);
+        let opp_has_move = pos.antichess_has_legal_move();
+        pos.undo_move(m);
+        if opp_has_move {
+            return false;
+        }
+    }
+    true
+}
+
 // Each table has a set of flags: all of them refer to DTZ tables, the last one
 // to WDL tables
 const STM: u8 = 1;
@@ -164,6 +229,134 @@ const fn off_a1h8(s: usize) -> i32 {
     (s >> 3) as i32 - (s & 7) as i32
 }
 
+/// Maps every square into the a1-d1-d4 triangle (`0..=9`).
+#[rustfmt::skip]
+const TRIANGLE: [usize; 64] = [
+    6, 0, 1, 2, 2, 1, 0, 6,
+    0, 7, 3, 4, 4, 3, 7, 0,
+    1, 3, 8, 5, 5, 8, 3, 1,
+    2, 4, 5, 9, 9, 5, 4, 2,
+    2, 4, 5, 9, 9, 5, 4, 2,
+    1, 3, 8, 5, 5, 8, 3, 1,
+    0, 7, 3, 4, 4, 3, 7, 0,
+    6, 0, 1, 2, 2, 1, 0, 6,
+];
+
+/// Inverse of `TRIANGLE`.
+const INV_TRIANGLE: [usize; 10] = [1, 2, 3, 10, 11, 19, 0, 9, 18, 27];
+
+/// Twist map for identical-piece leading groups (`min_like_man >= 3`).
+#[rustfmt::skip]
+const MULT_TWIST: [usize; 64] = [
+    15, 63, 55, 47, 40, 48, 56, 12,
+    62, 11, 39, 31, 24, 32,  8, 57,
+    54, 38,  7, 23, 16,  4, 33, 49,
+    46, 30, 22,  3,  0, 17, 25, 41,
+    45, 29, 21,  2,  1, 18, 26, 42,
+    53, 37,  6, 20, 19,  5, 34, 50,
+    61, 10, 36, 28, 27, 35,  9, 58,
+    14, 60, 52, 44, 43, 51, 59, 13,
+];
+
+const Z0: u64 = u64::MAX;
+
+/// Encoding of a pair of identical pieces (`min_like_man == 2`, Antichess).
+#[rustfmt::skip]
+const PP_IDX: [[u64; 64]; 10] = [[
+      0,  Z0,   1,   2,   3,   4,   5,   6,
+      7,   8,   9,  10,  11,  12,  13,  14,
+     15,  16,  17,  18,  19,  20,  21,  22,
+     23,  24,  25,  26,  27,  28,  29,  30,
+     31,  32,  33,  34,  35,  36,  37,  38,
+     39,  40,  41,  42,  43,  44,  45,  46,
+     Z0,  47,  48,  49,  50,  51,  52,  53,
+     54,  55,  56,  57,  58,  59,  60,  61,
+], [
+     62,  Z0,  Z0,  63,  64,  65,  Z0,  66,
+     Z0,  67,  68,  69,  70,  71,  72,  Z0,
+     73,  74,  75,  76,  77,  78,  79,  80,
+     81,  82,  83,  84,  85,  86,  87,  88,
+     89,  90,  91,  92,  93,  94,  95,  96,
+     Z0,  97,  98,  99, 100, 101, 102, 103,
+     Z0, 104, 105, 106, 107, 108, 109,  Z0,
+    110,  Z0, 111, 112, 113, 114,  Z0, 115,
+], [
+    116,  Z0,  Z0,  Z0, 117,  Z0,  Z0, 118,
+     Z0, 119, 120, 121, 122, 123, 124,  Z0,
+     Z0, 125, 126, 127, 128, 129, 130,  Z0,
+    131, 132, 133, 134, 135, 136, 137, 138,
+     Z0, 139, 140, 141, 142, 143, 144, 145,
+     Z0, 146, 147, 148, 149, 150, 151,  Z0,
+     Z0, 152, 153, 154, 155, 156, 157,  Z0,
+    158,  Z0,  Z0, 159, 160,  Z0,  Z0, 161,
+], [
+    162,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0, 163,
+     Z0, 164,  Z0, 165, 166, 167, 168,  Z0,
+     Z0, 169, 170, 171, 172, 173, 174,  Z0,
+     Z0, 175, 176, 177, 178, 179, 180,  Z0,
+     Z0, 181, 182, 183, 184, 185, 186,  Z0,
+     Z0,  Z0, 187, 188, 189, 190, 191,  Z0,
+     Z0, 192, 193, 194, 195, 196, 197,  Z0,
+    198,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0, 199,
+], [
+    200,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0, 201,
+     Z0, 202,  Z0,  Z0, 203,  Z0, 204,  Z0,
+     Z0,  Z0, 205, 206, 207, 208,  Z0,  Z0,
+     Z0, 209, 210, 211, 212, 213, 214,  Z0,
+     Z0,  Z0, 215, 216, 217, 218, 219,  Z0,
+     Z0,  Z0, 220, 221, 222, 223,  Z0,  Z0,
+     Z0, 224,  Z0, 225, 226,  Z0, 227,  Z0,
+    228,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0, 229,
+], [
+    230,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0, 231,
+     Z0, 232,  Z0,  Z0,  Z0,  Z0, 233,  Z0,
+     Z0,  Z0, 234,  Z0, 235, 236,  Z0,  Z0,
+     Z0,  Z0, 237, 238, 239, 240,  Z0,  Z0,
+     Z0,  Z0,  Z0, 241, 242, 243,  Z0,  Z0,
+     Z0,  Z0, 244, 245, 246, 247,  Z0,  Z0,
+     Z0, 248,  Z0,  Z0,  Z0,  Z0, 249,  Z0,
+    250,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0, 251,
+], [
+     Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0, 259,
+     Z0, 252,  Z0,  Z0,  Z0,  Z0, 260,  Z0,
+     Z0,  Z0, 253,  Z0,  Z0, 261,  Z0,  Z0,
+     Z0,  Z0,  Z0, 254, 262,  Z0,  Z0,  Z0,
+     Z0,  Z0,  Z0,  Z0, 255,  Z0,  Z0,  Z0,
+     Z0,  Z0,  Z0,  Z0,  Z0, 256,  Z0,  Z0,
+     Z0,  Z0,  Z0,  Z0,  Z0,  Z0, 257,  Z0,
+     Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0, 258,
+], [
+     Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,
+     Z0,  Z0,  Z0,  Z0,  Z0,  Z0, 268,  Z0,
+     Z0,  Z0, 263,  Z0,  Z0, 269,  Z0,  Z0,
+     Z0,  Z0,  Z0, 264, 270,  Z0,  Z0,  Z0,
+     Z0,  Z0,  Z0,  Z0, 265,  Z0,  Z0,  Z0,
+     Z0,  Z0,  Z0,  Z0,  Z0, 266,  Z0,  Z0,
+     Z0,  Z0,  Z0,  Z0,  Z0,  Z0, 267,  Z0,
+     Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,
+], [
+     Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,
+     Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,
+     Z0,  Z0,  Z0,  Z0,  Z0, 274,  Z0,  Z0,
+     Z0,  Z0,  Z0, 271, 275,  Z0,  Z0,  Z0,
+     Z0,  Z0,  Z0,  Z0, 272,  Z0,  Z0,  Z0,
+     Z0,  Z0,  Z0,  Z0,  Z0, 273,  Z0,  Z0,
+     Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,
+     Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,
+], [
+     Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,
+     Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,
+     Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,
+     Z0,  Z0,  Z0,  Z0, 277,  Z0,  Z0,  Z0,
+     Z0,  Z0,  Z0,  Z0, 276,  Z0,  Z0,  Z0,
+     Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,
+     Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,
+     Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,  Z0,
+]];
+
+/// The a7-a5-c5 triangle mask used in `PP_IDX` tie-breaking.
+const TEST45: u64 = 0x1_0307_0000_0000;
+
 /// The tables that map squares and groups of pieces to indices.
 struct Maps {
     pawns: [i32; SQUARE_NB],
@@ -172,11 +365,15 @@ struct Maps {
     // [MapA1D1D4][SQUARE_NB]
     kk: [[i32; SQUARE_NB]; 10],
     // [k][n] k elements from a set of n elements
-    binomial: [[i32; SQUARE_NB]; 6],
+    binomial: [[i32; SQUARE_NB]; 7],
     // [leadPawnsCnt][SQUARE_NB]
-    lead_pawn_idx: [[i32; SQUARE_NB]; 6],
+    lead_pawn_idx: [[i32; SQUARE_NB]; 7],
     // [leadPawnsCnt][FILE_A..FILE_D]
-    lead_pawns_size: [[i32; 4]; 6],
+    lead_pawns_size: [[i32; 4]; 7],
+    // [lead_len - 1][TRIANGLE]
+    mult_idx: [[u64; 10]; 6],
+    // [lead_len - 1]
+    mult_factor: [u64; 6],
 }
 
 static MAPS: Maps = Maps::new();
@@ -188,9 +385,11 @@ impl Maps {
             b1h1h7: [0; SQUARE_NB],
             a1d1d4: [0; SQUARE_NB],
             kk: [[0; SQUARE_NB]; 10],
-            binomial: [[0; SQUARE_NB]; 6],
-            lead_pawn_idx: [[0; SQUARE_NB]; 6],
-            lead_pawns_size: [[0; 4]; 6],
+            binomial: [[0; SQUARE_NB]; 7],
+            lead_pawn_idx: [[0; SQUARE_NB]; 7],
+            lead_pawns_size: [[0; 4]; 7],
+            mult_idx: [[0; 10]; 6],
+            mult_factor: [0; 6],
         };
 
         // MapB1H1H7[] encodes a square below a1-h8 diagonal to 0..27
@@ -282,7 +481,7 @@ impl Maps {
         let mut n = 1;
         while n < 64 {
             let mut k = 0;
-            while k < 6 && k <= n {
+            while k < 7 && k <= n {
                 m.binomial[k][n] = (if k > 0 { m.binomial[k - 1][n - 1] } else { 0 })
                     + (if k < n { m.binomial[k][n - 1] } else { 0 });
                 k += 1;
@@ -298,9 +497,9 @@ impl Maps {
         let mut available_squares = 47; // Available squares when lead pawn is in a2
 
         // Init the tables for the encoding of leading pawns group: with 7-men
-        // TB we can have up to 5 leading pawns (KPPPPPK).
+        // TB we can have up to 6 leading pawns (or 5 with two kings).
         let mut lead_pawns_cnt = 1;
-        while lead_pawns_cnt <= 5 {
+        while lead_pawns_cnt <= 6 {
             let mut f = FILE_A as usize;
             while f <= FILE_D as usize {
                 // Restart the index at every file because TB table is split
@@ -336,6 +535,24 @@ impl Maps {
                 f += 1;
             }
             lead_pawns_cnt += 1;
+        }
+
+        // Init identical-piece leading-group tables (Antichess min_like_man >= 3).
+        let mut i = 0;
+        while i < 6 {
+            let mut s = 0u64;
+            let mut j = 0;
+            while j < 10 {
+                m.mult_idx[i][j] = s;
+                s += if i == 0 {
+                    1
+                } else {
+                    m.binomial[i][MULT_TWIST[INV_TRIANGLE[j]]] as u64
+                };
+                j += 1;
+            }
+            m.mult_factor[i] = s;
+            i += 1;
         }
 
         m
@@ -560,12 +777,16 @@ struct PairsData {
     min_sym_len: u8,
     /// Number of blocks in the TB file
     blocks_num: u32,
-    /// Block size in bytes
+    /// Block size in bytes (`1 << block_shift`)
     sizeof_block: usize,
-    /// About every span values there is a SparseIndex[] entry
+    /// Log2 of `sizeof_block`
+    block_shift: u8,
+    /// About every span values there is a SparseIndex[] entry (`1 << span_shift`)
     span: usize,
+    /// Log2 of `span`
+    span_shift: u8,
     /// lowestSym[l] is the symbol of length l with the lowest value
-    lowest_sym: usize,
+    lowest_sym: Vec<u16>,
     /// The left and right symbols that expand each symbol: the 12 bits of
     /// each half of its 3 bytes. A symbol whose right half is 0xFFF has
     /// length 1, and its left half is the stored value. Symbols past the
@@ -605,8 +826,10 @@ impl Default for PairsData {
             min_sym_len: 0,
             blocks_num: 0,
             sizeof_block: 0,
+            block_shift: 0,
             span: 0,
-            lowest_sym: 0,
+            span_shift: 0,
+            lowest_sym: Vec::new(),
             btree: Vec::new(),
             block_length: 0,
             block_length_size: 0,
@@ -644,6 +867,8 @@ impl PairsData {
 /// A table file, mapped with its indexing information.
 struct MappedTable {
     mapping: Mapping,
+    /// Material key of the unflipped side assignment stored in the file header.
+    file_key: Key,
     /// [wtm / btm][FILE_A..FILE_D or 0]
     items: [[PairsData; 4]; 2],
     /// The DTZ map, in DTZ tables
@@ -667,16 +892,19 @@ struct TbTable {
     key2: Key,
     piece_count: usize,
     has_pawns: bool,
-    has_unique_pieces: bool,
+    unique_pieces: u8,
+    min_like_man: u8,
     /// [Lead color / other color]
     pawn_count: [u8; 2],
+    /// Pre-resolved `(path, magic)` for scanned variants (Antichess).
+    file_paths: [Option<(PathBuf, [u8; 4])>; 2],
     /// The WDL and the DTZ file, None if missing
     files: [OnceLock<Option<MappedTable>>; 2],
 }
 
 impl TbTable {
-    /// The table of `code`, such as "KRvK".
-    fn new(code: &str) -> TbTable {
+    /// The table of `code`, such as "KRvK" or "BBvB".
+    fn new(code: &str, file_paths: [Option<(PathBuf, [u8; 4])>; 2]) -> TbTable {
         // The strong side, before the 'v', is White for key and Black for
         // key2.
         let (strong, weak) = code.split_once('v').expect("a table's code has a 'v'");
@@ -703,11 +931,15 @@ impl TbTable {
 
         let count = |c: Color, pt: PieceType| counts[c.idx()][pt.idx()];
 
-        let mut has_unique_pieces = false;
+        let mut unique_pieces = 0u8;
+        let mut min_like_man = 0u8;
         for c in [WHITE, BLACK] {
-            for pt in PAWN.0..KING.0 {
-                if count(c, PieceType(pt)) == 1 {
-                    has_unique_pieces = true;
+            for pt in PAWN.0..=KING.0 {
+                let n = count(c, PieceType(pt)) as u8;
+                if n == 1 {
+                    unique_pieces += 1;
+                } else if n >= 2 && (min_like_man == 0 || n < min_like_man) {
+                    min_like_man = n;
                 }
             }
         }
@@ -724,8 +956,10 @@ impl TbTable {
             key2: material_key_of(&piece_count_for(BLACK)),
             piece_count: counts.iter().flatten().sum::<i32>() as usize,
             has_pawns: count(WHITE, PAWN) + count(BLACK, PAWN) > 0,
-            has_unique_pieces,
+            unique_pieces,
+            min_like_man,
             pawn_count: [count(lead, PAWN) as u8, count(other, PAWN) as u8],
+            file_paths,
             files: [OnceLock::new(), OnceLock::new()],
         }
     }
@@ -736,6 +970,7 @@ impl TbTable {
 pub struct Tables<V: Variant> {
     paths: Vec<PathBuf>,
     hash_table: Vec<Option<(Key, u32)>>,
+    hash_mask: usize,
     tables: Vec<TbTable>,
     found_dtz_files: usize,
     found_wdl_files: usize,
@@ -743,16 +978,15 @@ pub struct Tables<V: Variant> {
     variant: PhantomData<V>,
 }
 
-/// 4K table, indexed by key's 12 lsb
+/// Default 4K table for Chess/Atomic, indexed by key's 12 lsb.
 const HASH_SIZE: usize = 1 << 12;
-/// Number of elements allowed to map to the last bucket
-const HASH_OVERFLOW: usize = 1;
 
 impl<V: Variant> Default for Tables<V> {
     fn default() -> Self {
         Tables {
             paths: Vec::new(),
             hash_table: Vec::new(),
+            hash_mask: 0,
             tables: Vec::new(),
             found_dtz_files: 0,
             found_wdl_files: 0,
@@ -788,9 +1022,58 @@ impl Tablebases {
                 self.atomic = Tables::new(paths);
                 self.atomic.info()
             }
-            VariantKind::ThreeCheck | VariantKind::Crazyhouse | VariantKind::Antichess => None,
+            VariantKind::Antichess => {
+                self.antichess = Tables::new(paths);
+                self.antichess.info()
+            }
+            VariantKind::ThreeCheck | VariantKind::Crazyhouse => None,
         }
     }
+}
+
+/// Parses `(code, piece_count, is_dtz, magic)` from a Syzygy filename for a
+/// scanned variant such as Antichess.
+fn parse_scanned_filename(
+    format: &SyzygyFormat,
+    name: &str,
+) -> Option<(String, usize, bool, [u8; 4])> {
+    let (stem, is_dtz, magic, pawnless_only) =
+        if let Some(s) = name.strip_suffix(format.suffixes[WDL]) {
+            (s, false, format.magics[WDL], false)
+        } else if let Some(s) = name.strip_suffix(format.suffixes[DTZ]) {
+            (s, true, format.magics[DTZ], false)
+        } else if let (Some(suffixes), Some(magics)) =
+            (format.pawnless_suffixes, format.pawnless_magics)
+        {
+            if let Some(s) = name.strip_suffix(suffixes[WDL]) {
+                (s, false, magics[WDL], true)
+            } else {
+                let s = name.strip_suffix(suffixes[DTZ])?;
+                (s, true, magics[DTZ], true)
+            }
+        } else {
+            return None;
+        };
+
+    let (left, right) = stem.split_once('v')?;
+    if left.is_empty() || right.is_empty() || right.contains('v') {
+        return None;
+    }
+    let pieces = left.len() + right.len();
+    if pieces < 2 || pieces > format.max_pieces {
+        return None;
+    }
+    for side in [left, right] {
+        for ch in side.bytes() {
+            if !PIECE_TO_CHAR[1..7].contains(&ch) {
+                return None;
+            }
+            if pawnless_only && ch == b'P' {
+                return None;
+            }
+        }
+    }
+    Some((stem.to_string(), pieces, is_dtz, magic))
 }
 
 impl<V: Variant> Tables<V> {
@@ -810,11 +1093,17 @@ impl<V: Variant> Tables<V> {
             ..Tables::default()
         };
 
-        if tables.paths.is_empty() {
+        if tables.paths.is_empty() || V::SYZYGY.max_pieces == 0 {
             return tables;
         }
 
-        tables.hash_table = vec![None; HASH_SIZE + HASH_OVERFLOW];
+        if !V::SYZYGY.one_king {
+            tables.init_scanned();
+            return tables;
+        }
+
+        tables.hash_table = vec![None; HASH_SIZE];
+        tables.hash_mask = HASH_SIZE - 1;
 
         // Add entries in TB tables if the corresponding WDL file exists
         let range = |from: u8, to: u8| (from..=to).map(PieceType);
@@ -862,6 +1151,67 @@ impl<V: Variant> Tables<V> {
         }
 
         tables
+    }
+
+    /// Discovers tables by scanning `self.paths`, used by kingless variants
+    /// such as Antichess whose material space is too large to enumerate by
+    /// probing every possible filename.
+    fn init_scanned(&mut self) {
+        let mut wdl: HashMap<Key, (String, usize, PathBuf, [u8; 4])> = HashMap::new();
+        let mut dtz: HashMap<Key, (PathBuf, [u8; 4])> = HashMap::new();
+
+        for dir in &self.paths {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            let mut files: Vec<(String, PathBuf)> = entries
+                .filter_map(|e| {
+                    let e = e.ok()?;
+                    let name = e.file_name().into_string().ok()?;
+                    Some((name, e.path()))
+                })
+                .collect();
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for (name, path) in files {
+                let Some((code, pieces, is_dtz, magic)) = parse_scanned_filename(&V::SYZYGY, &name)
+                else {
+                    continue;
+                };
+                let probe = TbTable::new(&code, [None, None]);
+                let canonical = probe.key.min(probe.key2);
+                if is_dtz {
+                    dtz.entry(canonical).or_insert((path, magic));
+                } else {
+                    wdl.entry(canonical).or_insert((code, pieces, path, magic));
+                }
+            }
+        }
+
+        self.found_wdl_files = wdl.len();
+        self.found_dtz_files = dtz.len();
+        if wdl.is_empty() {
+            return;
+        }
+
+        let hash_len = (wdl.len().saturating_mul(4))
+            .next_power_of_two()
+            .max(HASH_SIZE);
+        self.hash_table = vec![None; hash_len];
+        self.hash_mask = hash_len - 1;
+
+        for (canonical, (code, pieces, wdl_path, wdl_magic)) in wdl {
+            self.max_cardinality = self.max_cardinality.max(pieces as i32);
+            let dtz_entry = dtz.remove(&canonical);
+            let table = TbTable::new(&code, [Some((wdl_path, wdl_magic)), dtz_entry]);
+            let (key, key2) = (table.key, table.key2);
+            let i = self.tables.len() as u32;
+            self.tables.push(table);
+            self.insert(key, i);
+            if key2 != key {
+                self.insert(key2, i);
+            }
+        }
     }
 
     /// What tables were found, unless no directory was given
@@ -915,7 +1265,7 @@ impl<V: Variant> Tables<V> {
         self.found_wdl_files += 1;
         self.max_cardinality = self.max_cardinality.max(pieces.len() as i32);
 
-        let table = TbTable::new(&code);
+        let table = TbTable::new(&code, [None, None]);
         let (key, key2) = (table.key, table.key2);
         let i = self.tables.len() as u32;
         self.tables.push(table);
@@ -927,12 +1277,12 @@ impl<V: Variant> Tables<V> {
     }
 
     fn insert(&mut self, mut key: Key, i: u32) {
-        let mut home_bucket = key as u32 as usize & (HASH_SIZE - 1);
+        let mask = self.hash_mask;
+        let mut home_bucket = key as u32 as usize & mask;
         let mut entry = Some((key, i));
-
-        // Ensure last element is empty to avoid overflow when looking up
         let mut bucket = home_bucket;
-        while bucket < HASH_SIZE + HASH_OVERFLOW - 1 {
+
+        for _ in 0..self.hash_table.len() {
             let other = self.hash_table[bucket];
             let other_key = match other {
                 Some((other_key, _)) if other_key != key => other_key,
@@ -942,17 +1292,18 @@ impl<V: Variant> Tables<V> {
                 }
             };
 
-            // Robin Hood hashing: If we've probed for longer than this
-            // element, insert here and search for a new spot for the other
-            // element instead.
-            let other_home_bucket = other_key as u32 as usize & (HASH_SIZE - 1);
-            if other_home_bucket > home_bucket {
+            // Robin Hood hashing: swap if the existing entry is closer to its
+            // home bucket than the entry being inserted.
+            let other_home_bucket = other_key as u32 as usize & mask;
+            let cur_dist = bucket.wrapping_sub(home_bucket) & mask;
+            let other_dist = bucket.wrapping_sub(other_home_bucket) & mask;
+            if other_dist < cur_dist {
                 self.hash_table[bucket] = entry;
                 entry = other;
                 key = other_key;
                 home_bucket = other_home_bucket;
             }
-            bucket += 1;
+            bucket = (bucket + 1) & mask;
         }
 
         fail("TB hash table size too low!");
@@ -963,12 +1314,13 @@ impl<V: Variant> Tables<V> {
             return None;
         }
 
-        let mut bucket = key as u32 as usize & (HASH_SIZE - 1);
+        let mask = self.hash_mask;
+        let mut bucket = key as u32 as usize & mask;
         loop {
             match self.hash_table[bucket] {
                 Some((k, i)) if k == key => return Some(&self.tables[i as usize]),
                 None => return None,
-                Some(_) => bucket += 1,
+                Some(_) => bucket = (bucket + 1) & mask,
             }
         }
     }
@@ -986,35 +1338,56 @@ impl<V: Variant> Tables<V> {
 
         e.files[T]
             .get_or_init(|| {
-                // Pieces strings in decreasing order for each color, like
-                // ("KPP","KR")
-                let (mut w, mut b) = (String::new(), String::new());
-                for pt in (PAWN.0..=KING.0).rev() {
-                    let ch = PIECE_TO_CHAR[pt as usize] as char;
-                    for _ in 0..pos.count(WHITE, PieceType(pt)) {
-                        w.push(ch);
-                    }
-                    for _ in 0..pos.count(BLACK, PieceType(pt)) {
-                        b.push(ch);
-                    }
-                }
-
-                let fname = if e.key == pos.material_key() {
-                    format!("{w}v{b}")
+                let (file, path, magic, label) = if let Some((ref path, magic)) = e.file_paths[T] {
+                    let file = File::open(path).ok()?;
+                    let label = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    (file, path.clone(), magic, label)
+                } else if !V::SYZYGY.one_king {
+                    return None;
                 } else {
-                    format!("{b}v{w}")
-                } + V::SYZYGY.suffixes[T];
+                    // Pieces strings in decreasing order for each color, like
+                    // ("KPP","KR")
+                    let (mut w, mut b) = (String::new(), String::new());
+                    for pt in (PAWN.0..=KING.0).rev() {
+                        let ch = PIECE_TO_CHAR[pt as usize] as char;
+                        for _ in 0..pos.count(WHITE, PieceType(pt)) {
+                            w.push(ch);
+                        }
+                        for _ in 0..pos.count(BLACK, PieceType(pt)) {
+                            b.push(ch);
+                        }
+                    }
 
-                let (file, path) = self.open(&fname)?;
-                let mapping = Mapping::new(file, &path, V::SYZYGY.magics[T])?;
+                    let fname = if e.key == pos.material_key() {
+                        format!("{w}v{b}")
+                    } else {
+                        format!("{b}v{w}")
+                    } + V::SYZYGY.suffixes[T];
+
+                    let (file, path) = self.open(&fname)?;
+                    (file, path, V::SYZYGY.magics[T], fname)
+                };
+
+                let mapping = Mapping::new(file, &path, magic)?;
                 let mut table = MappedTable {
                     mapping,
+                    file_key: e.key,
                     items: Default::default(),
                     map: 0,
                 };
 
-                if set::<T>(e, &mut table, V::SYZYGY.connected_kings).is_none() {
-                    fail(&format!("Corrupted table in file {fname}"));
+                if set::<T>(
+                    e,
+                    &mut table,
+                    V::SYZYGY.connected_kings,
+                    V::SYZYGY.captures_compulsory,
+                )
+                .is_none()
+                {
+                    fail(&format!("Corrupted table in file {label}"));
                 }
                 Some(table)
             })
@@ -1043,8 +1416,9 @@ impl<V: Variant> Tables<V> {
             };
         }
 
-        // KvK
-        if pos.count_both(ALL_PIECES) == 2 {
+        // KvK (only a forced draw in one-king variants; in Antichess KvK is a
+        // real tablebase where a king can force the opponent to capture it).
+        if V::SYZYGY.one_king && pos.count_both(ALL_PIECES) == 2 {
             return WDL_DRAW;
         }
 
@@ -1081,6 +1455,22 @@ impl<V: Variant> Tables<V> {
         pos: &mut Position<V>,
         result: &mut ProbeState,
     ) -> WdlScore {
+        // Fast path for quiet positions with no en passant (and no pawns when
+        // checking zeroing moves): move_count is guaranteed 0 and no_more_moves
+        // is false, so MoveList::new::<ALL> can be skipped with identical
+        // (WdlScore, ProbeState).
+        if pos.ep_square() == Square::NONE
+            && (!CHECK_ZEROING_MOVES || pos.pieces_cpt(pos.side_to_move(), PAWN).is_empty())
+            && !pos.has_pseudo_capture()
+        {
+            let value = self.probe_table::<WDL>(pos, result, WDL_DRAW);
+            if *result == ProbeState::Fail {
+                return WDL_DRAW;
+            }
+            *result = ProbeState::Ok;
+            return value;
+        }
+
         let mut best_value = WDL_LOSS;
         let mut scratch = V::Dirties::default();
 
@@ -1157,9 +1547,290 @@ impl<V: Variant> Tables<V> {
     ///  0 : draw
     ///  1 : win, but draw under 50-move rule
     ///  2 : win
+    #[inline(never)]
     pub fn probe_wdl(&self, pos: &mut Position<V>, result: &mut ProbeState) -> WdlScore {
         *result = ProbeState::Ok;
+        if V::SYZYGY.captures_compulsory {
+            return self.probe_antichess_wdl(pos, result);
+        }
         self.search::<false>(pos, result)
+    }
+
+    fn probe_antichess_wdl(&self, pos: &mut Position<V>, result: &mut ProbeState) -> WdlScore {
+        if pos.is_antichess_win() {
+            *result = ProbeState::ZeroingBestMove;
+            return WDL_WIN;
+        }
+        if pos.is_antichess_loss() {
+            *result = ProbeState::ZeroingBestMove;
+            return WDL_LOSS;
+        }
+        if !pos.antichess_has_captures() {
+            if self.get(pos.material_key()).is_none() {
+                *result = ProbeState::Fail;
+                return WDL_DRAW;
+            }
+            if !pos.antichess_has_quiet_move() {
+                *result = ProbeState::ZeroingBestMove;
+                return WDL_WIN;
+            }
+            if pos.count_both(ALL_PIECES) <= 5 {
+                return self.probe_table::<WDL>(pos, result, WDL_DRAW);
+            }
+        }
+        let (wdl, state) = self.probe_compulsory_captures(pos, WDL_LOSS, WDL_WIN, false, result);
+        if *result != ProbeState::Fail {
+            *result = match state {
+                AntiState::ZeroingBestMove => ProbeState::ZeroingBestMove,
+                AntiState::Normal | AntiState::Threat => ProbeState::Ok,
+            };
+        }
+        wdl
+    }
+
+    fn probe_compulsory_captures(
+        &self,
+        pos: &mut Position<V>,
+        mut alpha: WdlScore,
+        beta: WdlScore,
+        threats: bool,
+        result: &mut ProbeState,
+    ) -> (WdlScore, AntiState) {
+        if pos.is_antichess_win() {
+            return (WDL_WIN, AntiState::ZeroingBestMove);
+        }
+        if pos.is_antichess_loss() {
+            return (WDL_LOSS, AntiState::ZeroingBestMove);
+        }
+
+        let us = pos.side_to_move();
+        if pos.antichess_has_captures() {
+            if pos.count(!us, ALL_PIECES) > 1 {
+                let v = self.probe_antichess_captures(pos, alpha, beta, result);
+                return (v, AntiState::ZeroingBestMove);
+            }
+            return (WDL_LOSS, AntiState::ZeroingBestMove);
+        }
+        if !pos.antichess_has_quiet_move() {
+            return (WDL_WIN, AntiState::ZeroingBestMove);
+        }
+
+        let mut threats_found = false;
+        if threats || pos.count_both(ALL_PIECES) >= 6 {
+            let mut scratch = V::Dirties::default();
+            let our_one_piece = pos.count(us, ALL_PIECES) == 1;
+            for &m in &MoveList::new::<ALL>(pos) {
+                if pos.moved_piece(m).type_of() != PAWN {
+                    pos.make_move(m, &mut scratch);
+                    let opp_has_cap = pos.antichess_has_captures();
+                    let v_plus = if opp_has_cap {
+                        if our_one_piece {
+                            WDL_LOSS
+                        } else {
+                            self.probe_antichess_captures(pos, -beta, -alpha, result)
+                        }
+                    } else {
+                        0
+                    };
+                    pos.undo_move(m);
+
+                    if *result == ProbeState::Fail {
+                        return (WDL_DRAW, AntiState::Normal);
+                    }
+                    if opp_has_cap {
+                        let v = -v_plus;
+                        if v > alpha {
+                            threats_found = true;
+                            alpha = v;
+                            if alpha >= beta {
+                                return (v, AntiState::Threat);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let v = self.probe_table::<WDL>(pos, result, WDL_DRAW);
+        if *result == ProbeState::Fail {
+            return (WDL_DRAW, AntiState::Normal);
+        }
+        if v > alpha {
+            (v, AntiState::Normal)
+        } else {
+            (
+                alpha,
+                if threats_found {
+                    AntiState::Threat
+                } else {
+                    AntiState::Normal
+                },
+            )
+        }
+    }
+
+    fn probe_antichess_captures(
+        &self,
+        pos: &mut Position<V>,
+        mut alpha: WdlScore,
+        beta: WdlScore,
+        result: &mut ProbeState,
+    ) -> WdlScore {
+        let mut scratch = V::Dirties::default();
+        for &m in &MoveList::new::<ALL>(pos) {
+            pos.make_move(m, &mut scratch);
+            let (v_plus, _) = self.probe_compulsory_captures(pos, -beta, -alpha, false, result);
+            pos.undo_move(m);
+
+            if *result == ProbeState::Fail {
+                return WDL_DRAW;
+            }
+            let v = -v_plus;
+            if v > alpha {
+                alpha = v;
+                if alpha >= beta {
+                    break;
+                }
+            }
+        }
+        alpha
+    }
+
+    fn probe_antichess_dtz(
+        &self,
+        pos: &mut Position<V>,
+        result: &mut ProbeState,
+        allow_change_stm: bool,
+    ) -> i32 {
+        let (wdl, state) = self.probe_compulsory_captures(pos, WDL_LOSS, WDL_WIN, true, result);
+        if *result == ProbeState::Fail || wdl == WDL_DRAW {
+            return 0;
+        }
+
+        let us = pos.side_to_move();
+        let us_pieces = pos.pieces_c(us);
+        let us_pawns = pos.pieces_cpt(us, PAWN);
+
+        if state == AntiState::ZeroingBestMove || us_pieces == us_pawns {
+            *result = ProbeState::ZeroingBestMove;
+            return dtz_before_zeroing(wdl);
+        }
+
+        // Winning side: check for a winning non-capture pawn move (DTZ = 1)
+        // before reporting a threat move (DTZ = 2), since a position may have
+        // both a winning threat and a faster winning pawn push.
+        if wdl > WDL_DRAW && us_pawns.any() {
+            let mut scratch = V::Dirties::default();
+            for &m in &MoveList::new::<ALL>(pos) {
+                if !pos.capture(m) && pos.moved_piece(m).type_of() == PAWN {
+                    pos.make_move(m, &mut scratch);
+                    let mut child_r = ProbeState::Ok;
+                    let mut child_wdl = self.probe_antichess_wdl(pos, &mut child_r);
+                    if child_r == ProbeState::Fail {
+                        child_r = ProbeState::Ok;
+                        child_wdl = self
+                            .probe_compulsory_captures(pos, WDL_LOSS, WDL_WIN, true, &mut child_r)
+                            .0;
+                    }
+                    pos.undo_move(m);
+                    if child_r == ProbeState::Fail {
+                        *result = ProbeState::Fail;
+                        return 0;
+                    }
+                    if -child_wdl == wdl {
+                        *result = ProbeState::ZeroingBestMove;
+                        return dtz_before_zeroing(wdl);
+                    }
+                }
+            }
+        }
+        if state == AntiState::Threat && wdl > WDL_DRAW {
+            *result = ProbeState::Ok;
+            return dtz_before_zeroing(wdl) + 1;
+        }
+
+        let dtz = self.probe_table::<DTZ>(pos, result, wdl);
+        if *result == ProbeState::Fail {
+            return 0;
+        }
+        if *result != ProbeState::ChangeStm {
+            if wdl == WDL_LOSS && dtz > 1 && is_antichess_loss_in_one(pos) {
+                return -1;
+            }
+            // When the opponent only has pawns, any quiet move that does not
+            // stalemate them forces a zeroing pawn move on ply 2 (true
+            // DTZ = ±2), correcting `SINGLE_VALUE` tables such as `KvP` /
+            // `RBPPvP` without weakening `SINGLE_VALUE` tables with non-pawns
+            // (e.g. `RRvN`, which reaches true DTZ 4).
+            if (wdl == WDL_WIN || wdl == WDL_LOSS)
+                && dtz > 2
+                && pos.pieces_c(!us) == pos.pieces_cpt(!us, PAWN)
+            {
+                return 2 * sign_of(wdl);
+            }
+            let cursed = wdl == WDL_BLESSED_LOSS || wdl == WDL_CURSED_WIN;
+            return (dtz + 100 * i32::from(cursed)) * sign_of(wdl);
+        }
+
+        if !allow_change_stm {
+            *result = ProbeState::Fail;
+            return 0;
+        }
+
+        *result = ProbeState::Ok;
+        let mut scratch = V::Dirties::default();
+        let mut best: Option<i32> = if wdl > WDL_DRAW {
+            None
+        } else {
+            Some(dtz_before_zeroing(wdl))
+        };
+
+        for &m in &MoveList::new::<ALL>(pos) {
+            if pos.capture(m) || pos.moved_piece(m).type_of() == PAWN {
+                continue;
+            }
+            pos.make_move(m, &mut scratch);
+            if !pos.antichess_has_legal_move() {
+                // `m` leaves the opponent stalemated (immediate 1-ply loss for
+                // `us`): losing for `wdl > WDL_DRAW`, and for losing `wdl`,
+                // `best` already starts at `dtz_before_zeroing(wdl) <= -1`.
+                pos.undo_move(m);
+                continue;
+            }
+            let mut child_r = ProbeState::Ok;
+            let child_wdl = self.probe_antichess_wdl(pos, &mut child_r);
+            let matches_sign = child_r != ProbeState::Fail && (-child_wdl).signum() == wdl.signum();
+            let child_dtz = if matches_sign {
+                self.probe_antichess_dtz(pos, &mut child_r, false)
+            } else {
+                0
+            };
+            pos.undo_move(m);
+
+            if child_r == ProbeState::Fail {
+                *result = ProbeState::Fail;
+                return 0;
+            }
+            if !matches_sign {
+                continue;
+            }
+
+            let v = -child_dtz;
+            if v.signum() == wdl.signum() {
+                let next = v + sign_of(v);
+                if best.is_none_or(|b| next < b) {
+                    best = Some(next);
+                }
+            }
+        }
+
+        match best {
+            Some(v) => v,
+            None => {
+                *result = ProbeState::Fail;
+                0
+            }
+        }
     }
 
     /// Probe the DTZ table for a particular position. If *result != FAIL,
@@ -1194,6 +1865,9 @@ impl<V: Variant> Tables<V> {
     /// 100.
     pub fn probe_dtz(&self, pos: &mut Position<V>, result: &mut ProbeState) -> i32 {
         *result = ProbeState::Ok;
+        if V::SYZYGY.captures_compulsory {
+            return self.probe_antichess_dtz(pos, result, true);
+        }
         let wdl = self.search::<true>(pos, result);
 
         // DTZ tables don't store draws
@@ -1313,9 +1987,13 @@ impl<V: Variant> Tables<V> {
                 dtz + sign_of(dtz)
             };
 
-            // Make sure that a mating move is assigned a dtz value of 1
+            // Make sure that a mating move is assigned a dtz value of 1, and an
+            // Antichess move that stalemates the opponent is assigned -1.
             if pos.in_check() && dtz == 2 && MoveList::new::<ALL>(pos).is_empty() {
                 dtz = 1;
+            } else if V::SYZYGY.captures_compulsory && dtz == -2 && !pos.antichess_has_legal_move()
+            {
+                dtz = -1;
             }
 
             pos.undo_move(m.pv[0]);
@@ -1486,9 +2164,9 @@ fn decompress_pairs(d: &PairsData, bytes: &[u8], idx: u64) -> i32 {
     //       I(k) = k * d->span + d->span / 2      (1)
 
     // First step is to get the 'k' of the I(k) nearest to our idx, using
-    // definition (1)
+    // definition (1); `span` is always a power of two (`1 << d.span_shift`).
     let span = d.span as u64;
-    let k = (idx / span) as u32 as usize;
+    let k = (idx >> d.span_shift) as u32 as usize;
 
     // Then we read the corresponding SparseIndex[] entry
     let entry = d.sparse_index + 6 * k;
@@ -1501,7 +2179,7 @@ fn decompress_pairs(d: &PairsData, bytes: &[u8], idx: u64) -> i32 {
     //       idx = k * d->span + idx % d->span    (2)
     //
     // So from (1) and (2) we can compute idx - I(K):
-    let diff = (idx % span).wrapping_sub(span / 2) as i32;
+    let diff = (idx & (span - 1)).wrapping_sub(span >> 1) as i32;
 
     // Sum the above to offset to find the offset corresponding to our idx
     offset = offset.wrapping_add(diff);
@@ -1526,9 +2204,7 @@ fn decompress_pairs(d: &PairsData, bytes: &[u8], idx: u64) -> i32 {
 
     // Finally, we find the start address of our block of canonical Huffman
     // symbols
-    let mut ptr = (block as usize)
-        .saturating_mul(d.sizeof_block)
-        .saturating_add(d.data);
+    let mut ptr = ((block as usize) << d.block_shift).saturating_add(d.data);
 
     // Read the first 64 bits in our block, this is a (truncated) sequence of
     // unknown number of symbols of unknown length but we know the first one
@@ -1561,8 +2237,7 @@ fn decompress_pairs(d: &PairsData, bytes: &[u8], idx: u64) -> i32 {
 
         // Now add the value of the lowest symbol of length len to get our
         // symbol, of 12 bits
-        sym =
-            sym.wrapping_add(usize::from(u16_le(bytes, d.lowest_sym + 2 * len))) & (SYM_COUNT - 1);
+        sym = sym.wrapping_add(usize::from(d.lowest_sym[len])) & (SYM_COUNT - 1);
 
         // If our offset is within the number of values represented by symbol
         // sym, we are done.
@@ -1689,10 +2364,9 @@ fn do_probe_table<V: Variant, const T: usize>(
 ) -> i32 {
     let sides = if T == WDL { 2 } else { 1 };
     let mut squares = [Square(0); TBPIECES];
-    let mut pieces = [NO_PIECE; TBPIECES];
     let mut size = 0;
     let mut lead_pawns_cnt = 0;
-    let mut lead_pawns = Bitboard(0);
+    let mut used = Bitboard(0);
     let mut tb_file = FILE_A as usize;
 
     // A given TB entry like KRK has associated two material keys: KRvk and
@@ -1702,11 +2376,11 @@ fn do_probe_table<V: Variant, const T: usize>(
     // squares before to lookup.
     let symmetric_black_to_move = entry.key == entry.key2 && pos.side_to_move() == BLACK;
 
-    // TB files are calculated for white as the stronger side. For instance,
-    // we have KRvK, not KvKR. A position where the stronger side is white
-    // will have its material key == entry->key, otherwise we have to switch
-    // the color and flip the squares before to lookup.
-    let black_stronger = pos.material_key() != entry.key;
+    // TB files are calculated for white as the stronger side (or whichever side
+    // is stored unflipped in the file header, as in Antichess pawned tables
+    // like BvP.gtbw). A position matching `table.file_key` needs no flip;
+    // otherwise we switch colors and flip ranks before looking up.
+    let black_stronger = pos.material_key() != table.file_key;
 
     let flip = symmetric_black_to_move || black_stronger;
     let flip_color = if flip { 8 } else { 0 };
@@ -1725,8 +2399,8 @@ fn do_probe_table<V: Variant, const T: usize>(
 
         debug_assert!(pc.type_of() == PAWN);
 
-        lead_pawns = pos.pieces_cpt(pc.color(), PAWN);
-        for s in lead_pawns {
+        used = pos.pieces_cpt(pc.color(), PAWN);
+        for s in used {
             squares[size] = Square(s.0 ^ flip_squares);
             size += 1;
         }
@@ -1745,42 +2419,31 @@ fn do_probe_table<V: Variant, const T: usize>(
         tb_file = edge_distance(squares[0].file()) as usize;
     }
 
+    let d = table.get(sides, entry.has_pawns, stm, tb_file);
+
     // DTZ tables are one-sided, i.e. they store positions only for white to
     // move or only for black to move, so check for side to move to be stm,
     // early exit otherwise.
     if T == DTZ
-        && usize::from(table.get(sides, entry.has_pawns, stm, tb_file).flags & STM) != stm
+        && usize::from(d.flags & STM) != stm
         && !(entry.key == entry.key2 && !entry.has_pawns)
     {
         *result = ProbeState::ChangeStm;
         return 0;
     }
 
-    // Now we are ready to get all the position pieces (but the lead pawns)
-    // and directly map them to the correct color and square.
-    for s in pos.pieces() ^ lead_pawns {
+    // Collect the remaining pieces directly in `d.pieces` order, avoiding
+    // a separate pieces[] buffer and O(n^2) swap reordering.
+    for &stored_pc in &d.pieces[lead_pawns_cnt..entry.piece_count] {
+        let pc = Piece(stored_pc.0 ^ flip_color);
+        let bb = pos.pieces_cpt(pc.color(), pc.type_of()) & !used;
+        let s = bb.lsb();
         squares[size] = Square(s.0 ^ flip_squares);
-        pieces[size] = Piece(pos.piece_on(s).0 ^ flip_color);
         size += 1;
+        used ^= s;
     }
 
     debug_assert!(size >= 2);
-
-    let d = table.get(sides, entry.has_pawns, stm, tb_file);
-
-    // Then we reorder the pieces to have the same sequence as the one stored
-    // in pieces[i]: the sequence that ensures the best compression.
-    // Stockfish's loop as it is: it swaps `pieces` while it reads `d.pieces`.
-    #[allow(clippy::needless_range_loop)]
-    for i in lead_pawns_cnt..size - 1 {
-        for j in i + 1..size {
-            if d.pieces[i] == pieces[j] {
-                pieces.swap(i, j);
-                squares.swap(i, j);
-                break;
-            }
-        }
-    }
 
     // Now we map again the squares so that the square of the lead piece is
     // in the triangle A1-D1-D4.
@@ -1859,13 +2522,13 @@ fn do_probe_table<V: Variant, const T: usize>(
         //
         // In case we have at least 3 unique pieces (including kings) we
         // encode them together.
-        let leading = if entry.has_unique_pieces {
+        let leading: u64 = if entry.unique_pieces >= 3 {
             let s2 = squares[2].idx();
             let adjust1 = i32::from(s1 > s0);
             let adjust2 = i32::from(s2 > s0) + i32::from(s2 > s1);
             let (s1i, s2i) = (s1 as i32, s2 as i32);
 
-            if off(s0) {
+            (if off(s0) {
                 // First piece is below a1-h8 diagonal. MapA1D1D4[] maps the
                 // b1-d1-d3 triangle to 0...5. There are 63 squares for second
                 // piece and 62 (mapped to 0...61) for the third.
@@ -1891,14 +2554,81 @@ fn do_probe_table<V: Variant, const T: usize>(
                     + rank(s0) * 7 * 6
                     + (rank(s1) - adjust1) * 6
                     + (rank(s2) - adjust2)
+            }) as u64
+        } else if entry.unique_pieces == 2 {
+            // Two unique pieces (e.g., kings in KRRvKBB, or two unique pieces
+            // in Antichess): map them as a pair.
+            kings_index(s0, s1, V::SYZYGY.connected_kings) as u64
+        } else if entry.min_like_man == 2 {
+            // Antichess: pair of identical pieces (PP_IDX + TEST45).
+            if TRIANGLE[squares[0].idx()] > TRIANGLE[squares[1].idx()] {
+                squares.swap(0, 1);
             }
+            if squares[0].file() > FILE_D {
+                for s in &mut squares[..size] {
+                    *s = s.flip_file();
+                }
+            }
+            if squares[0].rank() > RANK_4 {
+                for s in &mut squares[..size] {
+                    *s = s.flip_rank();
+                }
+            }
+            if off_a1h8(squares[0].idx()) > 0
+                || (off_a1h8(squares[0].idx()) == 0 && off_a1h8(squares[1].idx()) > 0)
+            {
+                for s in &mut squares[..size] {
+                    *s = Square(((s.0 >> 3) | (s.0 << 3)) & 63);
+                }
+            }
+            if ((TEST45 >> squares[1].idx()) & 1) != 0
+                && TRIANGLE[squares[0].idx()] == TRIANGLE[squares[1].idx()]
+            {
+                squares.swap(0, 1);
+                for s in &mut squares[..size] {
+                    let f = s.0 ^ 56;
+                    *s = Square(((f >> 3) | (f << 3)) & 63);
+                }
+            }
+            PP_IDX[TRIANGLE[squares[0].idx()]][squares[1].idx()]
         } else {
-            // We don't have at least 3 unique pieces, like in KRRvKBB, just
-            // map the kings.
-            kings_index(s0, s1, V::SYZYGY.connected_kings)
+            // Antichess: three or more identical pieces in the leading group.
+            let lead = d.group_len[0];
+            for i in 1..lead {
+                if TRIANGLE[squares[0].idx()] > TRIANGLE[squares[i].idx()] {
+                    squares.swap(0, i);
+                }
+            }
+            if squares[0].file() > FILE_D {
+                for s in &mut squares[..size] {
+                    *s = s.flip_file();
+                }
+            }
+            if squares[0].rank() > RANK_4 {
+                for s in &mut squares[..size] {
+                    *s = s.flip_rank();
+                }
+            }
+            if off_a1h8(squares[0].idx()) > 0 {
+                for s in &mut squares[..size] {
+                    *s = Square(((s.0 >> 3) | (s.0 << 3)) & 63);
+                }
+            }
+            for i in 1..lead {
+                for j in (i + 1)..lead {
+                    if MULT_TWIST[squares[i].idx()] > MULT_TWIST[squares[j].idx()] {
+                        squares.swap(i, j);
+                    }
+                }
+            }
+            let mut m_idx = MAPS.mult_idx[lead - 1][TRIANGLE[squares[0].idx()]];
+            for (i, s) in squares.iter().enumerate().take(lead).skip(1) {
+                m_idx += MAPS.binomial[i][MULT_TWIST[s.idx()]] as u64;
+            }
+            m_idx
         };
 
-        idx = leading as u64;
+        idx = leading;
     }
 
     idx = idx.wrapping_mul(d.group_idx[0]);
@@ -1977,7 +2707,14 @@ fn set_symlen(d: &mut PairsData, s: usize, colour: &mut [u8], cyclic: &mut bool)
     (d.symlen(sl) + d.symlen(sr) + 1) as u8
 }
 
-fn set_sizes(d: &mut PairsData, bytes: &[u8], mut data: usize, end: usize) -> Option<usize> {
+fn set_sizes(
+    d: &mut PairsData,
+    bytes: &[u8],
+    mut data: usize,
+    end: usize,
+    is_dtz: bool,
+    captures_compulsory: bool,
+) -> Option<usize> {
     if !fits(data, 1, 1, end) {
         return None;
     }
@@ -1995,8 +2732,13 @@ fn set_sizes(d: &mut PairsData, bytes: &[u8], mut data: usize, end: usize) -> Op
             return None;
         }
 
-        // Here we store the single value
-        d.min_sym_len = bytes[data];
+        // Here we store the single value; Antichess single-value DTZ tables
+        // represent an offset of 1 (before map_score's +1), not bytes[data].
+        d.min_sym_len = if is_dtz {
+            u8::from(captures_compulsory)
+        } else {
+            bytes[data]
+        };
         data += 1;
         return Some(data);
     }
@@ -2017,11 +2759,13 @@ fn set_sizes(d: &mut PairsData, bytes: &[u8], mut data: usize, end: usize) -> Op
         return None;
     }
 
-    d.sizeof_block = 1 << bytes[data];
-    d.span = 1 << bytes[data + 1];
+    d.block_shift = bytes[data];
+    d.span_shift = bytes[data + 1];
+    d.sizeof_block = 1 << d.block_shift;
+    d.span = 1 << d.span_shift;
     data += 2;
     // Round up
-    d.sparse_index_size = (tb_size.wrapping_add(d.span as u64 - 1) / d.span as u64) as usize;
+    d.sparse_index_size = (tb_size.wrapping_add(d.span as u64 - 1) >> d.span_shift) as usize;
     let padding = bytes[data];
     data += 1;
     d.blocks_num = u32_le(bytes, data);
@@ -2042,13 +2786,16 @@ fn set_sizes(d: &mut PairsData, bytes: &[u8], mut data: usize, end: usize) -> Op
         return None;
     }
 
-    d.lowest_sym = data;
     let base64_size = usize::from(d.max_sym_len - d.min_sym_len) + 1;
     d.base64 = vec![0; base64_size];
 
     if !fits(data, base64_size as u64, 2, end) {
         return None;
     }
+
+    d.lowest_sym = (0..base64_size)
+        .map(|i| u16_le(bytes, data + 2 * i))
+        .collect();
 
     // See https://en.wikipedia.org/wiki/Huffman_coding
     // The canonical code is ordered such that longer symbols (in terms of the
@@ -2058,8 +2805,8 @@ fn set_sizes(d: &mut PairsData, bytes: &[u8], mut data: usize, end: usize) -> Op
     // and containing 64 bit values so that d->base64[i] >= d->base64[i+1].
     for i in (0..base64_size - 1).rev() {
         d.base64[i] = d.base64[i + 1]
-            .wrapping_add(u64::from(u16_le(bytes, d.lowest_sym + 2 * i)))
-            .wrapping_sub(u64::from(u16_le(bytes, d.lowest_sym + 2 * (i + 1))))
+            .wrapping_add(u64::from(d.lowest_sym[i]))
+            .wrapping_sub(u64::from(d.lowest_sym[i + 1]))
             / 2;
 
         if d.base64[i].wrapping_mul(2) < d.base64[i + 1] {
@@ -2206,11 +2953,16 @@ fn set_groups(
     let mut n = 0;
     let mut first_len: i32 = if e.has_pawns {
         0
-    } else if e.has_unique_pieces {
+    } else if e.unique_pieces >= 3 {
         3
-    } else {
+    } else if e.unique_pieces == 2 {
         2
+    } else {
+        i32::from(e.min_like_man)
     };
+    if first_len as usize > e.piece_count {
+        return None;
+    }
     d.group_len[n] = 1;
 
     // Number of pieces per group is stored in groupLen[], for instance in
@@ -2260,12 +3012,16 @@ fn set_groups(
             d.group_idx[0] = idx;
             idx = idx.wrapping_mul(if e.has_pawns {
                 *MAPS.lead_pawns_size.get(d.group_len[0])?.get(f)? as u64
-            } else if e.has_unique_pieces {
+            } else if e.unique_pieces >= 3 {
                 31332
-            } else if connected_kings {
-                518
+            } else if e.unique_pieces == 2 {
+                if connected_kings { 518 } else { 462 }
+            } else if e.min_like_man == 2 {
+                278
             } else {
-                462
+                *MAPS
+                    .mult_factor
+                    .get(usize::from(e.min_like_man).checked_sub(1)?)?
             });
         } else if k == order[1] {
             // Remaining pawns
@@ -2292,7 +3048,12 @@ fn set_groups(
 
 // Populate entry's PairsData records with data from the just memory-mapped
 // file. Called at first access.
-fn set<const T: usize>(e: &TbTable, table: &mut MappedTable, connected_kings: bool) -> Option<()> {
+fn set<const T: usize>(
+    e: &TbTable,
+    table: &mut MappedTable,
+    connected_kings: bool,
+    captures_compulsory: bool,
+) -> Option<()> {
     const SPLIT: u8 = 1;
     const HAS_PAWNS: u8 = 2;
 
@@ -2374,12 +3135,34 @@ fn set<const T: usize>(e: &TbTable, table: &mut MappedTable, connected_kings: bo
         }
     }
 
+    // Derive the unflipped material key directly from the file header's piece
+    // list so tables whose filename order differs from the stored side (such
+    // as Antichess BvP.gtbw) always flip consistently.
+    let mut header_counts = [0i32; PIECE_NB];
+    for &pc in &table.items[0][0].pieces[..e.piece_count] {
+        if pc.idx() >= PIECE_NB {
+            return None;
+        }
+        header_counts[pc.idx()] += 1;
+    }
+    table.file_key = material_key_of(&header_counts);
+    if table.file_key != e.key && table.file_key != e.key2 {
+        return None;
+    }
+
     data += data & 1; // Word alignment
 
     for f in 0..=max_file {
         for i in 0..sides {
             let mut d = std::mem::take(table.get_mut(sides, e.has_pawns, i, f));
-            let next = set_sizes(&mut d, table.mapping.bytes(), data, end);
+            let next = set_sizes(
+                &mut d,
+                table.mapping.bytes(),
+                data,
+                end,
+                T == DTZ,
+                captures_compulsory,
+            );
             *table.get_mut(sides, e.has_pawns, i, f) = d;
             data = next?;
         }
@@ -2394,7 +3177,7 @@ fn set<const T: usize>(e: &TbTable, table: &mut MappedTable, connected_kings: bo
             let d = table.get_mut(sides, e.has_pawns, i, f);
             d.sparse_index = data;
 
-            if !fits(data, d.sparse_index_size as u64, 6, end) {
+            if d.sparse_index_size > 0 && !fits(data, d.sparse_index_size as u64, 6, end) {
                 return None;
             }
 
@@ -2407,7 +3190,7 @@ fn set<const T: usize>(e: &TbTable, table: &mut MappedTable, connected_kings: bo
             let d = table.get_mut(sides, e.has_pawns, i, f);
             d.block_length = data;
 
-            if !fits(data, u64::from(d.block_length_size), 2, end) {
+            if d.block_length_size > 0 && !fits(data, u64::from(d.block_length_size), 2, end) {
                 return None;
             }
 
@@ -2421,7 +3204,8 @@ fn set<const T: usize>(e: &TbTable, table: &mut MappedTable, connected_kings: bo
             let d = table.get_mut(sides, e.has_pawns, i, f);
             d.data = data;
 
-            if !fits(data, u64::from(d.blocks_num), d.sizeof_block as u64, end) {
+            if d.blocks_num > 0 && !fits(data, u64::from(d.blocks_num), d.sizeof_block as u64, end)
+            {
                 return None;
             }
 
@@ -2479,5 +3263,379 @@ mod tests {
             }
             assert_eq!(placements.len(), pairs as usize);
         }
+    }
+
+    #[test]
+    fn parse_scanned_filename_accepts_antichess_and_rejects_invalid() {
+        let (code, pieces, is_dtz, magic) =
+            parse_scanned_filename(&ANTICHESS, "BBvB.stbw").expect("valid pawnless wdl");
+        assert_eq!(
+            (code.as_str(), pieces, is_dtz, magic),
+            ("BBvB", 3, false, [0x7B, 0xF6, 0x93, 0x15])
+        );
+
+        let (code, pieces, is_dtz, magic) =
+            parse_scanned_filename(&ANTICHESS, "BPvBP.gtbz").expect("valid pawned dtz");
+        assert_eq!(
+            (code.as_str(), pieces, is_dtz, magic),
+            ("BPvBP", 4, true, [0xD6, 0xF5, 0x1B, 0x50])
+        );
+
+        assert!(parse_scanned_filename(&ANTICHESS, "BPvB.stbw").is_none());
+        assert!(parse_scanned_filename(&ANTICHESS, "KvK.rtbw").is_none());
+        assert!(parse_scanned_filename(&ANTICHESS, "BBBBvBBB.stbw").is_none());
+    }
+
+    #[test]
+    fn antichess_opens_sixteen_byte_single_value_tables_and_probes_kvk() {
+        let dir =
+            std::env::temp_dir().join(format!("varifish-anti-tb-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Synthetic 16-byte single-value KvK.stbw (symmetric, pawnless, WDL=Win -> byte 4)
+        // and KvK.stbz (SINGLE_VALUE | WIN_PLIES -> offset 1 -> map_score +1 = 2 plies).
+        let mut wdl = [0u8; 16];
+        wdl[..4].copy_from_slice(&[0x7B, 0xF6, 0x93, 0x15]);
+        wdl[4] = 0; // symmetric, pawnless
+        wdl[5] = 0; // order[0] = 0
+        wdl[6] = make_piece(WHITE, KING).0;
+        wdl[7] = make_piece(BLACK, KING).0;
+        wdl[8] = SINGLE_VALUE;
+        wdl[9] = 4; // WDL_WIN (+2)
+        std::fs::write(dir.join("KvK.stbw"), wdl).unwrap();
+
+        let mut dtz = [0u8; 16];
+        dtz[..4].copy_from_slice(&[0xE4, 0xCF, 0xE7, 0x23]);
+        dtz[4] = 0;
+        dtz[5] = 0;
+        dtz[6] = make_piece(WHITE, KING).0;
+        dtz[7] = make_piece(BLACK, KING).0;
+        dtz[8] = SINGLE_VALUE | WIN_PLIES;
+        dtz[9] = 0; // ignored by Antichess SINGLE_VALUE DTZ (offset is 1)
+        std::fs::write(dir.join("KvK.stbz"), dtz).unwrap();
+
+        let tables = Tables::<Antichess>::new(dir.to_str().unwrap());
+        assert_eq!(tables.max_cardinality(), 2);
+        assert_eq!(
+            tables.info().as_deref(),
+            Some("Found 1 WDL and 1 DTZ tablebase files (up to 2-man).")
+        );
+
+        // Quiet KvK with distant kings (no immediate threat move): must read
+        // KvK.stbw / KvK.stbz rather than returning Chess's hardcoded KvK draw.
+        let mut pos =
+            Position::<Antichess>::from_fen("7k/8/8/8/8/8/8/K7 w - - 0 1", false).unwrap();
+        let mut state = ProbeState::Ok;
+        assert_eq!(tables.probe_wdl(&mut pos, &mut state), WDL_WIN);
+        assert_eq!(state, ProbeState::Ok);
+        assert_eq!(tables.probe_dtz(&mut pos, &mut state), 2);
+        assert_eq!(state, ProbeState::Ok);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn synth_antichess_pawnful_wdl(pieces: &[u8], pp: bool, values: [u8; 2]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&ANTICHESS.magics[WDL]);
+        buf.push(3); // split | has_pawns
+        for _file in 0..4 {
+            buf.push(0x00);
+            if pp {
+                buf.push(0x11);
+            }
+            for &p in pieces {
+                buf.push(p | (p << 4));
+            }
+        }
+        if buf.len() & 1 != 0 {
+            buf.push(0);
+        }
+        for _file in 0..4 {
+            for &value in &values {
+                buf.push(SINGLE_VALUE);
+                buf.push(value);
+            }
+        }
+        let aligned = ((buf.len().saturating_sub(1)) / 64 + 1) * 64 + 16;
+        buf.resize(aligned, 0);
+        buf
+    }
+
+    fn synth_antichess_pawnful_dtz(pieces: &[u8], pp: bool, flags: u8) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&ANTICHESS.magics[DTZ]);
+        buf.push(3); // split | has_pawns
+        for _file in 0..4 {
+            buf.push(0x00);
+            if pp {
+                buf.push(0x11);
+            }
+            buf.extend_from_slice(pieces);
+        }
+        if buf.len() & 1 != 0 {
+            buf.push(0);
+        }
+        for _file in 0..4 {
+            buf.push(flags);
+            buf.push(0);
+        }
+        let aligned = ((buf.len().saturating_sub(1)) / 64 + 1) * 64 + 16;
+        buf.resize(aligned, 0);
+        buf
+    }
+
+    fn synth_antichess_mapped_loss_one_dtz(pieces: &[u8], pp: bool) -> Vec<u8> {
+        // Minimal valid non-SINGLE_VALUE `.gtbz` whose file 1 stores `MAPPED`
+        // with `loss_map = [1]` (res=1 -> 2 plies -> raw DTZ 3).
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&ANTICHESS.magics[DTZ]);
+        buf.push(3); // split | has_pawns
+        for _file in 0..4 {
+            buf.push(0x00);
+            if pp {
+                buf.push(0x11);
+            }
+            buf.extend_from_slice(pieces);
+        }
+        if buf.len() & 1 != 0 {
+            buf.push(0);
+        }
+        // File 0: SINGLE_VALUE
+        buf.extend_from_slice(&[SINGLE_VALUE, 0]);
+        // File 1: non-SINGLE_VALUE, MAPPED (0x02), 1-symbol leaf outputting 0
+        buf.push(MAPPED); // flags: MAPPED, STM=0, LOSS_PLIES=0
+        buf.push(6); // block_shift = 6 (64 B block)
+        buf.push(24); // span_shift = 24 (span = 16M > tb_size -> sparse_index_size = 1)
+        buf.push(0); // padding
+        buf.extend_from_slice(&1u32.to_le_bytes()); // blocks_num = 1
+        buf.push(1); // max_sym_len = 1
+        buf.push(1); // min_sym_len = 1
+        buf.extend_from_slice(&0u16.to_le_bytes()); // lowest_sym[0] = 0
+        buf.extend_from_slice(&1u16.to_le_bytes()); // sym_count = 1
+        buf.extend_from_slice(&[0x00, 0xF0, 0xFF, 0x00]); // btree[0] = [0, 0xFFF] + odd pad
+        // Files 2..=3: SINGLE_VALUE
+        buf.extend_from_slice(&[SINGLE_VALUE, 0, SINGLE_VALUE, 0]);
+        // dtz_map for file 1: Win=[0], Loss=[1], CursedWin=[0], BlessedLoss=[0]
+        buf.extend_from_slice(&[1, 0, 1, 1, 1, 0, 1, 0]);
+        if buf.len() & 1 != 0 {
+            buf.push(0);
+        }
+        // sparse_index (1 entry * 6 B) + block_lengths (1 entry * 2 B)
+        buf.extend_from_slice(&[0u8; 6]);
+        buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
+        let data_start = (buf.len() + 0x3F) & !0x3F;
+        buf.resize(data_start + 64 + 16, 0);
+        buf
+    }
+
+    #[test]
+    fn antichess_dtz_handles_stalemates_pawn_pushes_and_single_value_tables() {
+        let dir =
+            std::env::temp_dir().join(format!("varifish-anti-dtz-fix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1a. SINGLE_VALUE RBPPvP (1-ply stalemate loss -> -1, not -3)
+        let rbpp = [0x09, 0x01, 0x01, 0x03, 0x04]; // bP, wP, wP, wB, wR
+        std::fs::write(
+            dir.join("RBPPvP.gtbw"),
+            synth_antichess_pawnful_wdl(&rbpp, true, [0, 4]),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("RBPPvP.gtbz"),
+            synth_antichess_pawnful_dtz(&rbpp, true, SINGLE_VALUE),
+        )
+        .unwrap();
+
+        // 1b. SINGLE_VALUE KvP (opponent only has pawns -> +2, not +3)
+        let kvp = [0x09, 0x06]; // bP, wK
+        std::fs::write(
+            dir.join("KvP.gtbw"),
+            synth_antichess_pawnful_wdl(&kvp, false, [4, 0]),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("KvP.gtbz"),
+            synth_antichess_pawnful_dtz(&kvp, false, SINGLE_VALUE),
+        )
+        .unwrap();
+
+        // 1c. SINGLE_VALUE pawnless RRvN (opponent has non-pawn N -> keeps +3 for 3..=4 plies)
+        let mut rrvn_w = [0u8; 16];
+        rrvn_w[..4].copy_from_slice(&[0x7B, 0xF6, 0x93, 0x15]);
+        rrvn_w[4] = 1; // split, pawnless
+        rrvn_w[5] = 0x00;
+        rrvn_w[6] = 0x44; // wR
+        rrvn_w[7] = 0x44; // wR
+        rrvn_w[8] = 0xAA; // bN
+        rrvn_w[9] = 0; // odd align
+        rrvn_w[10..14].copy_from_slice(&[SINGLE_VALUE, 4, SINGLE_VALUE, 0]);
+        let mut rrvn_w_full = rrvn_w.to_vec();
+        rrvn_w_full.resize(80, 0);
+        std::fs::write(dir.join("RRvN.stbw"), rrvn_w_full).unwrap();
+
+        let mut rrvn_z = [0u8; 80];
+        rrvn_z[..4].copy_from_slice(&[0xE4, 0xCF, 0xE7, 0x23]);
+        rrvn_z[4] = 1; // split, pawnless
+        rrvn_z[5] = 0x00;
+        rrvn_z[6] = 0x04;
+        rrvn_z[7] = 0x04;
+        rrvn_z[8] = 0x0A;
+        rrvn_z[9] = 0; // odd align
+        rrvn_z[10..12].copy_from_slice(&[SINGLE_VALUE, 0]); // STM=0, WIN_PLIES=0 -> 1 + 2*1 = 3
+        std::fs::write(dir.join("RRvN.stbz"), rrvn_z).unwrap();
+
+        // 2. Winning pawn push before Threat (BPvR + RvP)
+        std::fs::write(
+            dir.join("BPvR.gtbw"),
+            synth_antichess_pawnful_wdl(&[0x01, 0x03, 0x0C], false, [4, 0]),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("BPvR.gtbz"),
+            synth_antichess_pawnful_dtz(&[0x01, 0x03, 0x0C], false, SINGLE_VALUE),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("RvP.gtbw"),
+            synth_antichess_pawnful_wdl(&[0x09, 0x04], false, [0, 4]),
+        )
+        .unwrap();
+
+        // 3. ChangeStm Antichess stalemate child (KBPvBP with STM=1)
+        let kbpbp = [0x01, 0x09, 0x06, 0x03, 0x0B];
+        std::fs::write(
+            dir.join("KBPvBP.gtbw"),
+            synth_antichess_pawnful_wdl(&kbpbp, true, [0, 4]),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("KBPvBP.gtbz"),
+            synth_antichess_pawnful_dtz(&kbpbp, true, SINGLE_VALUE | STM),
+        )
+        .unwrap();
+
+        // 4. Direct non-SINGLE_VALUE KPvBP with loss_map=[1]
+        let kpbp = [0x01, 0x09, 0x06, 0x0B];
+        std::fs::write(
+            dir.join("KPvBP.gtbw"),
+            synth_antichess_pawnful_wdl(&kpbp, true, [0, 4]),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("KPvBP.gtbz"),
+            synth_antichess_mapped_loss_one_dtz(&kpbp, true),
+        )
+        .unwrap();
+
+        let tables = Tables::<Antichess>::new(dir.to_str().unwrap());
+        let mut state = ProbeState::Ok;
+
+        // 1a. RBPPvP 1-ply stalemate loss -> -1
+        let mut pos =
+            Position::<Antichess>::from_fen("3r4/8/p7/P7/5p2/7b/8/8 b - - 0 33", false).unwrap();
+        assert_eq!(tables.probe_dtz(&mut pos, &mut state), -1);
+        assert_eq!(state, ProbeState::Ok);
+
+        // 1b. KvP opponent-only-pawns -> +2
+        let mut pos =
+            Position::<Antichess>::from_fen("k7/8/8/8/8/8/5P2/8 b - - 0 1", false).unwrap();
+        assert_eq!(tables.probe_dtz(&mut pos, &mut state), 2);
+        assert_eq!(state, ProbeState::Ok);
+
+        // 1c. RRvN non-pawn opponent -> keeps +3 (covers true DTZ = 4)
+        let mut pos =
+            Position::<Antichess>::from_fen("1R6/1R6/8/8/8/7n/8/8 w - - 0 1", false).unwrap();
+        assert_eq!(tables.probe_dtz(&mut pos, &mut state), 3);
+        assert_eq!(state, ProbeState::Ok);
+
+        // 2. Winning pawn push (1. c6) beats threat move (1. Bc6) -> +1
+        let mut pos =
+            Position::<Antichess>::from_fen("r1B5/8/8/2P5/8/8/8/8 w - - 99 1", false).unwrap();
+        assert_eq!(tables.probe_dtz(&mut pos, &mut state), 1);
+        assert_eq!(state, ProbeState::ZeroingBestMove);
+
+        // 3. ChangeStm stalemate child -> -1 (and root_probe assigns dtz = -1 -> -MAX_DTZ + 1)
+        let mut pos =
+            Position::<Antichess>::from_fen("7k/7b/8/8/8/1p6/1P6/B7 b - - 0 1", false).unwrap();
+        assert_eq!(tables.probe_dtz(&mut pos, &mut state), -1);
+        assert_eq!(state, ProbeState::Ok);
+        let mut root_moves: Vec<RootMove> = MoveList::new::<ALL>(&pos)
+            .iter()
+            .copied()
+            .map(RootMove::new)
+            .collect();
+        assert!(tables.root_probe(&mut pos, &mut root_moves, true, true, &|| false));
+        assert!(
+            root_moves.iter().all(|rm| rm.tb_rank == -MAX_DTZ + 1),
+            "expected dtz = -1 (-MAX_DTZ + 1) for every 1-ply stalemate loss: {:?}",
+            root_moves.iter().map(|rm| rm.tb_rank).collect::<Vec<_>>()
+        );
+
+        // 4. Direct non-SINGLE_VALUE `.gtbz`: -1 for 1-ply stalemate loss, -3 when opponent moves
+        let mut stale =
+            Position::<Antichess>::from_fen("7k/8/8/8/8/1p6/1P6/B7 b - - 0 1", false).unwrap();
+        assert_eq!(tables.probe_dtz(&mut stale, &mut state), -1);
+        assert_eq!(state, ProbeState::Ok);
+
+        let mut free =
+            Position::<Antichess>::from_fen("k7/8/8/8/8/1p6/1P6/1B6 b - - 0 1", false).unwrap();
+        assert_eq!(tables.probe_dtz(&mut free, &mut state), -3);
+        assert_eq!(state, ProbeState::Ok);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn has_pseudo_capture_never_misses_a_non_ep_capture() {
+        use crate::misc::Prng;
+
+        fn check<V: Variant>(fens: &[&str]) {
+            let mut rng = Prng::new(0x5A17_1234_ABCD_EF01);
+            let mut scratch = V::Dirties::default();
+            for &fen in fens {
+                let mut pos = Position::<V>::from_fen(fen, false).unwrap();
+                for _ in 0..40 {
+                    let moves = MoveList::new::<ALL>(&pos);
+                    let has_non_ep_cap = moves
+                        .iter()
+                        .any(|&m| pos.capture(m) && m.type_of() != EN_PASSANT);
+                    if has_non_ep_cap {
+                        assert!(
+                            pos.has_pseudo_capture(),
+                            "false negative in {} at {}",
+                            V::NAME,
+                            pos.fen()
+                        );
+                    }
+                    if moves.is_empty() {
+                        break;
+                    }
+                    let m = *moves
+                        .iter()
+                        .nth((rng.rand64() % moves.len() as u64) as usize)
+                        .unwrap();
+                    pos.make_move(m, &mut scratch);
+                }
+            }
+        }
+
+        check::<Chess>(&[
+            crate::position::START_FEN,
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        ]);
+        check::<Atomic>(&[
+            crate::position::START_FEN,
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/8/8/3k4/3K4/8/4P3/4R3 w - - 0 1",
+        ]);
+        check::<Antichess>(&[
+            crate::position::START_FEN,
+            "8/4P3/8/3k4/8/8/8/1R6 w - - 0 1",
+            "rnbqkbnr/pppppppp/8/8/8/4P3/PPPP1PPP/RNBQKBNR b - - 0 1",
+        ]);
     }
 }

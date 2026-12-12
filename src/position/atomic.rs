@@ -24,7 +24,7 @@
 //!   refused, as Lichess and Stockfish's chess refuse such positions.
 
 use super::*;
-use crate::movegen::{CAPTURES, EVASIONS, QUIETS};
+use crate::movegen::{CAPTURES, EVASIONS, QUIETS, splat_moves, splat_pawn_moves};
 use crate::variant::Atomic;
 
 /// The atomic capture values of Atomic-Stockfish's static exchange
@@ -56,6 +56,9 @@ struct Generation {
     // The squares between our king and the enemy sliders aligned with it,
     // which a capture must empty for the king to come under attack.
     danger: Bitboard,
+    // `danger` plus every square adjacent to it: a capture landing outside
+    // this mask cannot explode any square in `danger`.
+    danger_zone: Bitboard,
     // Captures may land on enemy pieces not next to our king.
     capture_targets: Bitboard,
     // Moves other than captures and the king's may land on these empty
@@ -67,6 +70,72 @@ struct Generation {
 #[inline(always)]
 fn adjacent(s1: Square, s2: Square) -> bool {
     pseudo_attacks(KING, s1).has(s2)
+}
+
+/// All squares sharing a rank or file with any square next to `k`.
+static KING_RING_ORTHO: [Bitboard; SQUARE_NB] = {
+    let mut table = [Bitboard::EMPTY; SQUARE_NB];
+    let mut k = 0i32;
+    while k < 64 {
+        let kf = k & 7;
+        let kr = k >> 3;
+        let mut mask = 0u64;
+        let mut s = 0i32;
+        while s < 64 {
+            let sf = s & 7;
+            let sr = s >> 3;
+            if (sf - kf).abs() <= 1 || (sr - kr).abs() <= 1 {
+                mask |= 1u64 << s;
+            }
+            s += 1;
+        }
+        table[k as usize] = Bitboard(mask);
+        k += 1;
+    }
+    table
+};
+
+/// All squares sharing a diagonal or anti-diagonal with any square next to `k`.
+static KING_RING_DIAG: [Bitboard; SQUARE_NB] = {
+    let mut table = [Bitboard::EMPTY; SQUARE_NB];
+    let mut k = 0i32;
+    while k < 64 {
+        let kf = k & 7;
+        let kr = k >> 3;
+        let mut mask = 0u64;
+        let mut s = 0i32;
+        while s < 64 {
+            let sf = s & 7;
+            let sr = s >> 3;
+            if ((sf - sr) - (kf - kr)).abs() <= 2 || ((sf + sr) - (kf + kr)).abs() <= 2 {
+                mask |= 1u64 << s;
+            }
+            s += 1;
+        }
+        table[k as usize] = Bitboard(mask);
+        k += 1;
+    }
+    table
+};
+
+/// All squares attacked by knights standing on the squares of `b` (symmetric).
+#[inline(always)]
+const fn knight_attacks_bb(b: Bitboard) -> Bitboard {
+    let b = b.0;
+    let not_a = !FILE_A_BB.0;
+    let not_h = !FILE_H_BB.0;
+    let not_ab = !(FILE_A_BB.0 | (FILE_A_BB.0 << 1));
+    let not_gh = !(FILE_H_BB.0 | (FILE_H_BB.0 >> 1));
+    let h1 = ((b >> 1) & not_h) | ((b << 1) & not_a);
+    let h2 = ((b >> 2) & not_gh) | ((b << 2) & not_ab);
+    Bitboard((h1 << 16) | (h1 >> 16) | (h2 << 8) | (h2 >> 8))
+}
+
+/// All squares in `b` or adjacent to a square in `b`.
+#[inline(always)]
+fn king_dilate(b: Bitboard) -> Bitboard {
+    let horiz = b | shift(b, EAST) | shift(b, WEST);
+    horiz | shift(horiz, NORTH) | shift(horiz, SOUTH)
 }
 
 /// Rules that positions of any variant can compute, which the code shared by
@@ -122,30 +191,26 @@ impl<V: Variant> Position<V> {
     /// either is missing. The squares the other side attacks are computed
     /// lazily, as for chess.
     pub(super) fn atomic_set_extra_bitboards(&self, st: &mut StateInfo<V>) {
-        for c in [WHITE, BLACK] {
-            if self.has_king(c) {
-                self.update_slider_blockers(c, st);
-            } else {
-                st.blockers_for_king[c.idx()] = Bitboard::EMPTY;
-                st.pinners[(!c).idx()] = Bitboard::EMPTY;
-            }
-        }
-
         let us = self.side_to_move;
         let them = !us;
         st.check_squares = [Bitboard::EMPTY; super::STATE_PIECE_TYPES];
         if self.has_king(us) && self.has_king(them) {
             let ksq = self.king_square(them);
             if !adjacent(ksq, self.king_square(us)) {
+                self.update_slider_blockers(WHITE, st);
+                self.update_slider_blockers(BLACK, st);
                 let (bishop_attacks, rook_attacks) = both_attacks_bb(ksq, self.pieces());
                 st.check_squares[PAWN.idx()] = pawn_attacks(them, ksq);
                 st.check_squares[KNIGHT.idx()] = pseudo_attacks(KNIGHT, ksq);
                 st.check_squares[BISHOP.idx()] = bishop_attacks;
                 st.check_squares[ROOK.idx()] = rook_attacks;
                 st.check_squares[QUEEN.idx()] = bishop_attacks | rook_attacks;
+                st.threats[ALL_PIECES.idx()].set(Bitboard::EMPTY);
+                return;
             }
         }
-
+        st.blockers_for_king = [Bitboard::EMPTY; COLOR_NB];
+        st.pinners = [Bitboard::EMPTY; COLOR_NB];
         st.threats[ALL_PIECES.idx()].set(Bitboard::EMPTY);
     }
 
@@ -466,12 +531,66 @@ impl<V: Variant> Position<V> {
         Ok(())
     }
 
+    /// Whether any non-king piece of `attacker` attacks at least one square of
+    /// `ring` (a subset of `target_ksq`'s king ring). Checks all pawns and
+    /// knights branchlessly in one mask, then visits only sliders aligned with
+    /// `target_ksq`'s king ring.
+    #[inline(always)]
+    fn atomic_ring_attacked(&self, ring: Bitboard, target_ksq: Square, attacker: Color) -> bool {
+        if ring.is_empty() {
+            return false;
+        }
+        if ((pawn_attacks_bb(!attacker, ring) & self.pieces_cpt(attacker, PAWN))
+            | (knight_attacks_bb(ring) & self.pieces_cpt(attacker, KNIGHT)))
+        .any()
+        {
+            return true;
+        }
+        let bq = self.pieces_cpt2(attacker, BISHOP, QUEEN) & KING_RING_DIAG[target_ksq.idx()];
+        let rq = self.pieces_cpt2(attacker, ROOK, QUEEN) & KING_RING_ORTHO[target_ksq.idx()];
+        if (bq | rq).is_empty() {
+            return false;
+        }
+        let occ = self.pieces();
+        for sq in bq {
+            if (attacks_bb(BISHOP, sq, occ) & ring).any() {
+                return true;
+            }
+        }
+        for sq in rq {
+            if (attacks_bb(ROOK, sq, occ) & ring).any() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the side to move has a capture that explodes the other king and
+    /// wins at once (equivalent to `self.atomic_winning_capture() != Move::none()`).
+    #[inline(always)]
+    pub(crate) fn atomic_has_winning_capture(&self) -> bool {
+        let us = self.side_to_move;
+        let them = !us;
+        debug_assert!(self.has_king(us) && self.has_king(them));
+
+        let their_ksq = self.king_square(them);
+        let blast = pseudo_attacks(KING, their_ksq) & !pseudo_attacks(KING, self.king_square(us));
+        if self.atomic_ring_attacked(blast & self.pieces_c(them), their_ksq, us) {
+            return true;
+        }
+
+        let ep = self.ep_square();
+        ep != Square::NONE
+            && blast.has(ep)
+            && (pawn_attacks(them, ep) & self.pieces_cpt(us, PAWN)).any()
+    }
+
     /// A capture by which the side to move, which has a king, explodes the
     /// other king and wins at once, or `Move::none()`: one onto a piece next
     /// to the other king and not next to its own, which its king, attacking
     /// only squares next to itself, never makes, or en passant onto such a
     /// square.
-    #[inline]
+    #[inline(never)]
     pub fn atomic_winning_capture(&self) -> Move {
         let us = self.side_to_move;
         let them = !us;
@@ -514,12 +633,23 @@ impl<V: Variant> Position<V> {
             return false;
         }
 
+        let our_ksq = self.king_square(us);
         let their_ksq = self.king_square(!us);
-        let capturers = self.pieces_c(!us) ^ their_ksq;
-        let ring = pseudo_attacks(KING, self.king_square(us)) & self.pieces_c(us);
+        let ring =
+            pseudo_attacks(KING, our_ksq) & self.pieces_c(us) & !pseudo_attacks(KING, their_ksq);
+        if ring.is_empty() {
+            return false;
+        }
 
-        ring.into_iter()
-            .any(|s| !adjacent(s, their_ksq) && (self.attackers_to(s) & capturers).any())
+        // `threats[ALL_PIECES]` is computed lazily without our king, so it is
+        // a superset of non-king enemy attacks onto `ring` (which excludes the
+        // enemy king's ring).
+        let cached = self.st().threats[ALL_PIECES.idx()].get();
+        if cached.any() && (cached & ring).is_empty() {
+            return false;
+        }
+
+        self.atomic_ring_attacked(ring, our_ksq, !us)
     }
 }
 
@@ -588,15 +718,14 @@ impl Position<Atomic> {
             let pt = self.piece_on(from).type_of();
             if pt != KING {
                 // While the kings are adjacent, which makes both immune, the
-                // check squares are empty, and a discovered check is none.
+                // check squares and blockers are empty.
                 if self.check_squares(pt).has(to) {
                     return true;
                 }
                 if !self.blockers_for_king(them).has(from) {
                     return false;
                 }
-                return !adjacent(self.king_square(self.side_to_move), self.king_square(them))
-                    && (line_bb(from, to) & self.pieces_cpt(them, KING)).is_empty();
+                return (line_bb(from, to) & self.pieces_cpt(them, KING)).is_empty();
             }
 
             // The king itself gives check only by discovery: by leaving a
@@ -623,9 +752,36 @@ impl Position<Atomic> {
         let them = !us;
         let from = m.from_sq();
         let to = m.to_sq();
-        let pc = self.piece_on(from);
         let ksq = self.king_square(us);
         let their_ksq = self.king_square(them);
+
+        // Normal captures explode the capturer, so check can only be given by
+        // discovering a surviving friendly slider onto the enemy king.
+        if m.type_of() == NORMAL && !self.empty(to) {
+            if adjacent(ksq, their_ksq)
+                || adjacent(to, their_ksq)
+                || adjacent(to, ksq)
+                || to == their_ksq
+            {
+                return false;
+            }
+            let occ = self.pieces();
+            let removed = from | to | (pseudo_attacks(KING, to) & occ & !self.pieces_pt(PAWN));
+            let ortho_ray = pseudo_attacks(ROOK, their_ksq);
+            let diag_ray = pseudo_attacks(BISHOP, their_ksq);
+            let our_rq = self.pieces_cpt2(us, ROOK, QUEEN) & !removed;
+            let our_bq = self.pieces_cpt2(us, BISHOP, QUEEN) & !removed;
+            let check_ortho = (ortho_ray & our_rq).any() && (ortho_ray & removed).any();
+            let check_diag = (diag_ray & our_bq).any() && (diag_ray & removed).any();
+            if !check_ortho && !check_diag {
+                return false;
+            }
+            let post = occ & !removed;
+            return (check_ortho && (attacks_bb(ROOK, their_ksq, post) & our_rq).any())
+                || (check_diag && (attacks_bb(BISHOP, their_ksq, post) & our_bq).any());
+        }
+
+        let pc = self.piece_on(from);
 
         // Find the board after the move.
         let mut occupied;
@@ -721,15 +877,22 @@ impl Position<Atomic> {
         debug_assert!(m.is_ok());
         let mut dts = if RECORD { dts } else { None };
 
-        let mut k = self.st().key ^ ZOBRIST.side;
-        // SAFETY: the state is pushed below, before `states` changes.
-        let st = unsafe { self.next_state() };
+        let prev = self.st();
+        let mut k = prev.key ^ ZOBRIST.side;
+        let prev_rule50 = prev.rule50;
+        let prev_rep_window = prev.rep_window;
+        let prev_castling = prev.castling_rights;
+        let prev_ep = prev.ep_square;
+        // SAFETY: the state is pushed below, before `states` changes, and all
+        // fields between `rule50` and `key` are written unconditionally below.
+        // `st.extra` is only read when undoing a capture, which initializes it.
+        let st = unsafe { self.next_state_keys() };
 
         // The ply counters; rule50 is reset below for captures and pawn moves.
         self.game_ply += 1;
-        st.rule50 += 1;
-        st.rep_window += 1;
-        st.extra = AtomicState::default();
+        st.rule50 = prev_rule50 + 1;
+        st.rep_window = prev_rep_window + 1;
+        st.ep_square = Square::NONE;
 
         let us = self.side_to_move;
         let them = !us;
@@ -744,7 +907,7 @@ impl Position<Atomic> {
             self.piece_on(to)
         };
 
-        debug_assert!(m.type_of() != EN_PASSANT || to == st.ep_square);
+        debug_assert!(m.type_of() != EN_PASSANT || to == prev_ep);
 
         let dp = &mut dirties.dirty_piece;
         dp.pc = pc;
@@ -758,12 +921,11 @@ impl Position<Atomic> {
         debug_assert!(captured.is_none() || captured.color() == them);
         debug_assert!(captured.type_of() != KING);
 
-        if st.ep_square != Square::NONE {
-            k ^= ZOBRIST.enpassant[st.ep_square.file() as usize];
-            st.ep_square = Square::NONE;
+        if prev_ep != Square::NONE {
+            k ^= ZOBRIST.enpassant[prev_ep.file() as usize];
         }
 
-        let mut castling_rights = st.castling_rights
+        let mut castling_rights = prev_castling
             & !(self.castling_rights_mask[from.idx()] | self.castling_rights_mask[to.idx()]);
 
         if captured.is_some() {
@@ -775,16 +937,20 @@ impl Position<Atomic> {
                 to
             };
 
-            self.remove_exploded(st, &mut k, from, dts.as_deref_mut());
-            self.remove_exploded(st, &mut k, capsq, dts.as_deref_mut());
+            let blast_bb =
+                pseudo_attacks(KING, to) & self.pieces() & !self.pieces_pt(PAWN) & !square_bb(from);
+            debug_assert!(!blast_bb.has(from) && !blast_bb.has(capsq));
+            let blast = Blast::new(blast_bb, &self.board);
 
-            let blast = Blast::new(
-                pseudo_attacks(KING, to) & self.pieces() & !self.pieces_pt(PAWN),
-                &self.board,
-            );
+            if let Some(dts) = dts {
+                self.remove_blast_threats(from | capsq | blast_bb, dts);
+            }
+
+            self.remove_exploded(st, &mut k, from);
+            self.remove_exploded(st, &mut k, capsq);
             for (_, s) in blast.iter() {
                 castling_rights &= !self.castling_rights_mask[s.idx()];
-                self.remove_exploded(st, &mut k, s, dts.as_deref_mut());
+                self.remove_exploded(st, &mut k, s);
             }
             debug_assert!(self.has_king(us));
 
@@ -800,33 +966,7 @@ impl Position<Atomic> {
             st.rep_window = 0;
         } else if m.type_of() == CASTLING {
             debug_assert!(pc == make_piece(us, KING));
-
-            let rook = make_piece(us, ROOK);
-            let (rfrom, rto) = match dts {
-                // Castling changes at most 36 threats, which chess's list
-                // holds.
-                Some(dts) => {
-                    let mut castling_dts = DirtyThreats::new();
-                    let squares = self.do_castling::<true>(
-                        us,
-                        from,
-                        &mut to,
-                        Some(&mut castling_dts),
-                        Some(dp),
-                    );
-                    for &threat in &castling_dts {
-                        dts.push(threat);
-                    }
-                    squares
-                }
-                None => self.do_castling::<true>(us, from, &mut to, None, Some(dp)),
-            };
-            let keys = ZOBRIST.psq[rook.idx()][rfrom.idx()]
-                ^ ZOBRIST.psq[rook.idx()][rto.idx()]
-                ^ ZOBRIST.psq[pc.idx()][from.idx()]
-                ^ ZOBRIST.psq[pc.idx()][to.idx()];
-            k ^= keys;
-            st.non_pawn_key[us.idx()] ^= keys;
+            self.atomic_do_castling(us, pc, from, &mut to, dts, dp, st, &mut k);
         } else {
             let keys = ZOBRIST.psq[pc.idx()][from.idx()] ^ ZOBRIST.psq[pc.idx()][to.idx()];
             k ^= keys;
@@ -870,7 +1010,7 @@ impl Position<Atomic> {
             }
         }
 
-        k ^= ZOBRIST.castling[st.castling_rights as usize & 15]
+        k ^= ZOBRIST.castling[prev_castling as usize & 15]
             ^ ZOBRIST.castling[castling_rights as usize & 15];
         st.castling_rights = castling_rights;
         st.captured_piece = captured;
@@ -916,10 +1056,11 @@ impl Position<Atomic> {
         st.repetition = 0;
         let end = st.rep_window;
         if end >= 4 {
-            let n = self.states.len();
             let mut i = 4;
             while i <= end {
-                let stp = &self.states[n - i as usize];
+                // SAFETY: `st.rep_window <= self.states.len()`, and `self.st()`
+                // is still the previous state (1 ply back from `st`).
+                let stp = unsafe { self.states.back((i - 1) as usize) };
                 if stp.key == st.key && stp.piece_placement == st.piece_placement {
                     st.repetition = if stp.repetition != 0 { -i } else { i };
                     break;
@@ -928,22 +1069,162 @@ impl Position<Atomic> {
             }
         }
 
-        // SAFETY: `next_state` was called above.
+        // SAFETY: `next_state_keys` was called above.
         unsafe { self.push_next_state() };
 
         debug_assert_eq!(self.check(), Ok(()));
     }
 
-    /// Removes the piece on `s`, which a capture explodes, from the board and
-    /// from the keys and material of `st`; the key is `k`.
-    #[inline(always)]
-    fn remove_exploded(
+    /// Out-of-line castling path for `atomic_play`, keeping the 512-byte
+    /// temporary `DirtyThreats` buffer off `atomic_play`'s stack frame.
+    #[allow(clippy::too_many_arguments)]
+    #[cold]
+    #[inline(never)]
+    fn atomic_do_castling(
         &mut self,
+        us: Color,
+        pc: Piece,
+        from: Square,
+        to: &mut Square,
+        dts: Option<&mut AtomicDirtyThreats>,
+        dp: &mut DirtyPiece,
         st: &mut StateInfo<Atomic>,
         k: &mut Key,
-        s: Square,
-        dts: Option<&mut AtomicDirtyThreats>,
     ) {
+        let rook = make_piece(us, ROOK);
+        let (rfrom, rto) = match dts {
+            // Castling changes at most 36 threats, which chess's list holds.
+            Some(dts) => {
+                let mut castling_dts = DirtyThreats::new();
+                let squares =
+                    self.do_castling::<true>(us, from, to, Some(&mut castling_dts), Some(dp));
+                for &threat in &castling_dts {
+                    dts.push(threat);
+                }
+                squares
+            }
+            None => self.do_castling::<true>(us, from, to, None, Some(dp)),
+        };
+        let keys = ZOBRIST.psq[rook.idx()][rfrom.idx()]
+            ^ ZOBRIST.psq[rook.idx()][rto.idx()]
+            ^ ZOBRIST.psq[pc.idx()][from.idx()]
+            ^ ZOBRIST.psq[pc.idx()][to.idx()];
+        *k ^= keys;
+        st.non_pawn_key[us.idx()] ^= keys;
+    }
+
+    /// Records the exact threat difference when all pieces on `exploded` leave
+    /// the board simultaneously (while `self` still holds the pre-blast board).
+    /// Avoids emitting intermediate slider threats between exploded pieces that
+    /// cancel out during sequential removal.
+    #[inline(never)]
+    fn remove_blast_threats(&self, exploded: Bitboard, dts: &mut AtomicDirtyThreats) {
+        let occ_before = self.pieces();
+        let occ_after = occ_before & !exploded;
+        let kings_before = self.pieces_pt(KING);
+        let occ_before_no_k = occ_before ^ kings_before;
+        let occ_before_no_kq = occ_before_no_k ^ self.pieces_pt(QUEEN);
+        let occ_after_no_k = occ_after & !kings_before;
+        let surviving = !exploded;
+        let knights = self.pieces_pt(KNIGHT);
+        let knight_or_rook = knights | self.pieces_pt(ROOK);
+        let bq = self.pieces_pt2(BISHOP, QUEEN);
+        let rq = self.pieces_pt2(ROOK, QUEEN);
+        let wpawns = self.pieces_cpt(WHITE, PAWN);
+        let bpawns = self.pieces_cpt(BLACK, PAWN);
+        let queens = self.pieces_pt(QUEEN);
+
+        for s in exploded {
+            let pc = self.piece_on(s);
+            let pt = pc.type_of();
+            let (b_attacks, r_attacks) = both_attacks_bb(s, occ_before);
+            let slider_attacks = b_attacks | r_attacks;
+            let sliders = (bq & b_attacks) | (rq & r_attacks);
+            let surviving_sliders = sliders & surviving;
+
+            if pt != KING {
+                let knight_attacks = pseudo_attacks(KNIGHT, s);
+                let pawn_att = pawn_attacks(pc.color(), s);
+                let threat_targets = std::hint::select_unpredictable(
+                    pt == PAWN,
+                    knight_or_rook,
+                    std::hint::select_unpredictable(
+                        pt == BISHOP || pt == ROOK,
+                        occ_before_no_kq,
+                        occ_before_no_k,
+                    ),
+                );
+                let attacks = std::hint::select_unpredictable(
+                    pt == PAWN,
+                    pawn_att,
+                    std::hint::select_unpredictable(
+                        pt == KNIGHT,
+                        knight_attacks,
+                        std::hint::select_unpredictable(
+                            pt == BISHOP,
+                            b_attacks,
+                            std::hint::select_unpredictable(pt == ROOK, r_attacks, slider_attacks),
+                        ),
+                    ),
+                );
+                let threatened = attacks & threat_targets;
+
+                let mut incoming = knight_attacks & knights;
+                if (pt.idx() & 1) == 0 {
+                    incoming |=
+                        (pawn_attacks(WHITE, s) & bpawns) | (pawn_attacks(BLACK, s) & wpawns);
+                }
+                let direct_sliders = if pt == QUEEN {
+                    surviving_sliders & queens
+                } else {
+                    surviving_sliders
+                };
+                let incoming_surviving = (incoming & surviving) | direct_sliders;
+
+                #[cfg(use_avx512icl)]
+                {
+                    self.write_threats::<true, _>(pc, false, s, threatened, dts);
+                    self.write_threats::<false, _>(pc, false, s, incoming_surviving, dts);
+                }
+                #[cfg(not(use_avx512icl))]
+                {
+                    for to in threatened {
+                        dts.push(DirtyThreat::new(pc, self.piece_on(to), s, to, false));
+                    }
+                    for src in incoming_surviving {
+                        dts.push(DirtyThreat::new(self.piece_on(src), pc, src, s, false));
+                    }
+                }
+            }
+
+            // Each surviving slider directly attacking `s` before the blast now
+            // hits the closest surviving piece strictly beyond `s` along the
+            // same ray.
+            for slider_sq in surviving_sliders {
+                let beyond = ray_pass_bb(slider_sq, s) & occ_after;
+                if beyond.any() {
+                    let hit = if s > slider_sq {
+                        beyond.lsb()
+                    } else {
+                        beyond.msb()
+                    };
+                    if occ_after_no_k.has(hit) {
+                        let slider = self.piece_on(slider_sq);
+                        let target = self.piece_on(hit);
+                        if can_slider_threat(target, slider) {
+                            dts.push(DirtyThreat::new(slider, target, slider_sq, hit, true));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Removes the piece on `s`, which a capture explodes, from the board and
+    /// from the keys and material of `st`; the key is `k`. Threats are already
+    /// recorded by `remove_blast_threats`.
+    #[inline(always)]
+    fn remove_exploded(&mut self, st: &mut StateInfo<Atomic>, k: &mut Key, s: Square) {
         let pc = self.piece_on(s);
         let c = pc.color();
         let psq = ZOBRIST.psq[pc.idx()][s.idx()];
@@ -962,7 +1243,7 @@ impl Position<Atomic> {
             }
         }
 
-        self.atomic_remove_piece(s, dts);
+        self.remove_piece(s, None);
     }
 
     /// Removes the piece on `s`, recording in `dts`, if given, the threats
@@ -1016,26 +1297,29 @@ impl Position<Atomic> {
         let us = self.side_to_move;
         let from = m.from_sq();
         let mut to = m.to_sq();
-        let st = self.st().clone();
+        let mt = m.type_of();
+        let captured = self.st().captured_piece;
 
-        if m.type_of() == CASTLING {
+        if mt == NORMAL && captured.is_none() {
+            self.move_piece(to, from, None);
+        } else if mt == CASTLING {
             self.do_castling::<false>(us, from, &mut to, None, None);
-        } else if st.captured_piece.is_some() {
-            for (pc, s) in st.extra.blast.iter() {
+        } else if captured.is_some() {
+            let extra = self.st().extra;
+            for (pc, s) in extra.blast.iter() {
                 self.put_piece(pc, s, None);
             }
-            let capsq = if m.type_of() == EN_PASSANT {
+            let capsq = if mt == EN_PASSANT {
                 to - pawn_push(us)
             } else {
                 to
             };
-            self.put_piece(st.captured_piece, capsq, None);
-            self.put_piece(st.extra.capturer, from, None);
-        } else if m.type_of() == PROMOTION {
+            self.put_piece(captured, capsq, None);
+            self.put_piece(extra.capturer, from, None);
+        } else {
+            debug_assert!(mt == PROMOTION);
             self.remove_piece(to, None);
             self.put_piece(make_piece(us, PAWN), from, None);
-        } else {
-            self.move_piece(to, from, None);
         }
 
         self.states.pop();
@@ -1177,6 +1461,7 @@ impl Position<Atomic> {
                 self.blockers_for_king(us) & self.pieces_c(us)
             },
             danger,
+            danger_zone: king_dilate(danger),
             capture_targets: self.pieces_c(them) & !pseudo_attacks(KING, ksq),
             quiet_targets: if checkers.is_empty() {
                 !self.pieces()
@@ -1201,9 +1486,11 @@ impl Position<Atomic> {
         // attacks, or next to the other king, where it is immune.
         if T != CAPTURES {
             let safe = !self.threats_by(ALL_PIECES) | self.threats_by(KING);
-            for to in pseudo_attacks(KING, ksq) & !self.pieces() & safe {
-                moves.push(Move::new(ksq, to));
-            }
+            splat_moves(
+                moves,
+                ksq,
+                pseudo_attacks(KING, ksq) & !self.pieces() & safe,
+            );
         }
 
         if T == QUIETS && !g.in_check && self.can_castle(castling_rights_of(us, ANY_CASTLING)) {
@@ -1270,8 +1557,14 @@ impl Position<Atomic> {
             return true;
         }
 
+        self.atomic_capture_safe_slow(g.ksq, removed)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn atomic_capture_safe_slow(&self, ksq: Square, removed: Bitboard) -> bool {
         let occupied = self.pieces() & !removed;
-        (self.attackers_to_occ(g.ksq, occupied) & self.pieces_c(!self.side_to_move) & occupied)
+        (self.attackers_to_occ(ksq, occupied) & self.pieces_c(!self.side_to_move) & occupied)
             .is_empty()
     }
 
@@ -1305,12 +1598,8 @@ impl Position<Atomic> {
             let b1 = shift(pawns_not_on_7 & pushable, up) & empty_squares;
             let b2 = shift(b1 & t_rank3_bb, up) & empty_squares;
 
-            for to in b1 & g.quiet_targets {
-                moves.push(Move::new(to - up, to));
-            }
-            for to in b2 & g.quiet_targets {
-                moves.push(Move::new(to - up - up, to));
-            }
+            splat_pawn_moves::<Atomic>(moves, b1 & g.quiet_targets, up);
+            splat_pawn_moves::<Atomic>(moves, b2 & g.quiet_targets, up + up);
         }
 
         // Promotions and underpromotions
@@ -1333,9 +1622,18 @@ impl Position<Atomic> {
         // Standard and en passant captures
         if T != QUIETS {
             for d in [up_right, up_left] {
-                for to in shift(pawns_not_on_7, d) & g.capture_targets {
-                    if self.atomic_capture_is_legal(g, to - d, to, to) {
-                        moves.push(Move::new(to - d, to));
+                let caps = shift(pawns_not_on_7, d) & g.capture_targets;
+                if g.adjacent
+                    || (!g.in_check
+                        && (shift(caps, -d) & g.danger).is_empty()
+                        && (caps & g.danger_zone).is_empty())
+                {
+                    splat_pawn_moves::<Atomic>(moves, caps, d);
+                } else {
+                    for to in caps {
+                        if self.atomic_capture_is_legal(g, to - d, to, to) {
+                            moves.push(Move::new(to - d, to));
+                        }
                     }
                 }
             }
@@ -1364,13 +1662,34 @@ impl Position<Atomic> {
         let pt = PieceType(PT);
         let us = self.side_to_move;
 
-        for from in self.pieces_cpt(us, pt) {
+        let pieces = if T == QUIETS && pt == KNIGHT {
+            self.pieces_cpt(us, pt) & !g.pinned
+        } else {
+            self.pieces_cpt(us, pt)
+        };
+
+        for from in pieces {
+            if T == CAPTURES
+                && pt != KNIGHT
+                && (pseudo_attacks(pt, from) & g.capture_targets).is_empty()
+            {
+                continue;
+            }
             let attacks = attacks_bb(pt, from, self.pieces());
 
             if T != QUIETS {
-                for to in attacks & g.capture_targets {
-                    if self.atomic_capture_is_legal(g, from, to, to) {
-                        moves.push(Move::new(from, to));
+                let caps = attacks & g.capture_targets;
+                if g.adjacent
+                    || (!g.in_check && !g.danger.has(from) && (caps & g.danger_zone).is_empty())
+                {
+                    if caps.any() {
+                        splat_moves(moves, from, caps);
+                    }
+                } else {
+                    for to in caps {
+                        if self.atomic_capture_is_legal(g, from, to, to) {
+                            moves.push(Move::new(from, to));
+                        }
                     }
                 }
             }
@@ -1380,9 +1699,7 @@ impl Position<Atomic> {
                 if g.pinned.has(from) {
                     b &= line_bb(g.ksq, from);
                 }
-                for to in b {
-                    moves.push(Move::new(from, to));
-                }
+                splat_moves(moves, from, b);
             }
         }
     }
@@ -1550,5 +1867,97 @@ mod tests {
         assert!(checked > 2000, "checked={checked}");
         assert!(no_quiet > 0, "expected positions with no legal quiet moves");
         assert!(in_checks > 0, "expected in-check positions");
+    }
+
+    #[test]
+    fn fast_ring_tables_and_checks_match_references() {
+        for k in 0..SQUARE_NB {
+            let ksq = Square(k as u8);
+            let mut ortho = Bitboard::EMPTY;
+            let mut diag = Bitboard::EMPTY;
+            for r in pseudo_attacks(KING, ksq) {
+                ortho |= pseudo_attacks(ROOK, r);
+                diag |= pseudo_attacks(BISHOP, r);
+            }
+            assert!((ortho & !KING_RING_ORTHO[k]).is_empty(), "ortho k={k}");
+            assert!((diag & !KING_RING_DIAG[k]).is_empty(), "diag k={k}");
+        }
+
+        let mut rng = Prng::new(0xA701_C456);
+        for _ in 0..200 {
+            let bb = Bitboard(rng.rand64());
+            let mut expected = Bitboard::EMPTY;
+            for s in bb {
+                expected |= pseudo_attacks(KNIGHT, s);
+            }
+            assert_eq!(knight_attacks_bb(bb), expected);
+        }
+
+        let starts = [
+            (
+                "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+                false,
+            ),
+            (
+                "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+                false,
+            ),
+            ("1r5k/3p4/8/2P1p3/8/8/1N6/K5R1 w - - 0 1", false),
+            ("8/8/8/3kK3/8/2r5/8/5Q2 w - - 0 1", false),
+            (
+                "rkqbnrnb/pppppppp/8/8/8/8/PPPPPPPP/RKQBNRNB w FAfa - 0 1",
+                true,
+            ),
+        ];
+
+        let mut wins = 0usize;
+        let mut threats = 0usize;
+        let mut cap_checks = 0usize;
+        for &(fen, chess960) in &starts {
+            for _ in 0..15 {
+                let mut pos = Position::<Atomic>::from_fen(fen, chess960).unwrap();
+                for _ in 0..60 {
+                    if !pos.has_king(WHITE) || !pos.has_king(BLACK) {
+                        break;
+                    }
+                    let has_win = pos.atomic_has_winning_capture();
+                    let win_mv = pos.atomic_winning_capture();
+                    assert_eq!(has_win, win_mv != Move::none(), "win fen={}", pos.fen());
+                    wins += has_win as usize;
+
+                    let us = pos.side_to_move;
+                    let their_ksq = pos.king_square(!us);
+                    let capturers = pos.pieces_c(!us) ^ their_ksq;
+                    let expected_blast = (pseudo_attacks(KING, pos.king_square(us))
+                        & pos.pieces_c(us))
+                    .into_iter()
+                    .any(|s| !adjacent(s, their_ksq) && (pos.attackers_to(s) & capturers).any());
+                    // Check both before and after populating cached `threats`.
+                    assert_eq!(pos.atomic_under_blast_threat(), expected_blast);
+                    let _ = pos.threats_by(ALL_PIECES);
+                    assert_eq!(pos.atomic_under_blast_threat(), expected_blast);
+                    threats += expected_blast as usize;
+
+                    let moves = MoveList::new::<ALL>(&pos);
+                    if moves.is_empty() {
+                        break;
+                    }
+                    for &mv in &moves {
+                        if pos.capture(mv) {
+                            let gc = pos.gives_check(mv);
+                            pos.do_move(mv, gc, &mut AtomicDirties::default());
+                            let actual = pos.atomic_checkers_of(pos.side_to_move).any();
+                            assert_eq!(gc, actual, "gives_check {mv:?}");
+                            cap_checks += gc as usize;
+                            pos.undo_move(mv);
+                        }
+                    }
+                    let mv = moves.as_slice()[rng.rand64() as usize % moves.len()];
+                    let gc = pos.gives_check(mv);
+                    pos.do_move(mv, gc, &mut AtomicDirties::default());
+                }
+            }
+        }
+        assert!(wins > 0 && threats > 0 && cap_checks > 0);
     }
 }

@@ -13,7 +13,7 @@ use std::mem::MaybeUninit;
 
 use super::accumulator::{AccumulatorCaches, AccumulatorStack, MoveRecord};
 use super::architecture::{L1, L2, L3, LAYER_STACKS, NetworkArchitecture, RAW_LAYER_STACKS};
-use super::common::{Aligned, OUTPUT_SCALE, Reader, VERSION, write_u16, write_u32};
+use super::common::{Aligned, Reader, VERSION, write_u16, write_u32};
 use super::eval_file::NetworkFile;
 use super::feature_transformer::{FeatureTransformer, INPUT_DIMENSIONS};
 use super::nnz_helper::NnzInfo;
@@ -335,9 +335,7 @@ impl<const VARIANT_HASH: u32> Network<VARIANT_HASH> {
         debug_assert!(bucket < self.network.len());
         // SAFETY: `layer_stack_index` entries are validated below
         // `stored_layer_stacks <= self.network.len()` on load.
-        let positional = unsafe { self.network.get_unchecked(bucket) }
-            .propagate(transformed_features, &nnz_info);
-        positional / OUTPUT_SCALE
+        unsafe { self.network.get_unchecked(bucket) }.propagate(transformed_features, &nnz_info)
     }
 
     /// The evaluation by each layer stack.
@@ -363,7 +361,7 @@ impl<const VARIANT_HASH: u32> Network<VARIANT_HASH> {
         NnueEvalTrace {
             positional: std::array::from_fn(|bucket| {
                 if bucket < layer_stacks {
-                    self.network[bucket].propagate(transformed_features, &nnz_info) / OUTPUT_SCALE
+                    self.network[bucket].propagate(transformed_features, &nnz_info)
                 } else {
                     VALUE_ZERO
                 }
@@ -409,8 +407,11 @@ impl<const VARIANT_HASH: u32> Network<VARIANT_HASH> {
         };
 
         // Officers are the pieces other than pawns and kings
-        let officers = |c: Color| (pos.pieces_c(c) & !pos.pieces_pt2(PAWN, KING)).popcount();
-        let many = usize::from(officers(WHITE).max(officers(BLACK)) >= 2);
+        let non_pk = !pos.pieces_pt2(PAWN, KING);
+        let w_off = (pos.pieces_c(WHITE) & non_pk).0;
+        let b_off = (pos.pieces_c(BLACK) & non_pk).0;
+        let many =
+            usize::from(((w_off & w_off.wrapping_sub(1)) | (b_off & b_off.wrapping_sub(1))) != 0);
 
         let raw = ((band * 4 + queens) * 3 + layout) * 2 + many;
         debug_assert!(raw < self.layer_stack_index.len());

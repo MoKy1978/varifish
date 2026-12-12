@@ -108,6 +108,74 @@ impl<V: Variant> Position<V> {
         false
     }
 
+    /// Tests whether the side to move has exactly one legal capture (and
+    /// therefore exactly one legal move, since captures are mandatory).
+    #[inline]
+    pub fn antichess_has_single_capture(&self) -> bool {
+        debug_assert!(V::ANTICHESS);
+        let us = self.side_to_move;
+        let them = !us;
+        let enemies = self.pieces_c(them);
+        if enemies.is_empty() || self.pieces_c(us).is_empty() {
+            return false;
+        }
+
+        let t_rank7_bb = if us == WHITE { RANK_7_BB } else { RANK_2_BB };
+        let up_right = if us == WHITE { NORTH_EAST } else { SOUTH_WEST };
+        let up_left = if us == WHITE { NORTH_WEST } else { SOUTH_EAST };
+
+        let pawns = self.pieces_cpt(us, PAWN);
+        let pawns_on_7 = pawns & t_rank7_bb;
+        // Every capture-promotion produces 5 moves (Q, R, B, N, K), never 1.
+        if pawns_on_7.any()
+            && ((shift(pawns_on_7, up_right) | shift(pawns_on_7, up_left)) & enemies).any()
+        {
+            return false;
+        }
+
+        let pawns_not_on_7 = pawns & !t_rank7_bb;
+        let mut count = (shift(pawns_not_on_7, up_right) & enemies).popcount()
+            + (shift(pawns_not_on_7, up_left) & enemies).popcount();
+        if count > 1 {
+            return false;
+        }
+        if self.ep_square() != Square::NONE {
+            count += (pawns_not_on_7 & pawn_attacks(them, self.ep_square())).popcount();
+            if count > 1 {
+                return false;
+            }
+        }
+
+        for sq in self.pieces_cpt(us, KNIGHT) {
+            count += (pseudo_attacks(KNIGHT, sq) & enemies).popcount();
+            if count > 1 {
+                return false;
+            }
+        }
+        for sq in self.pieces_cpt(us, KING) {
+            count += (pseudo_attacks(KING, sq) & enemies).popcount();
+            if count > 1 {
+                return false;
+            }
+        }
+
+        let occupied = self.pieces();
+        for sq in self.pieces_c(us) & self.pieces_pt2(BISHOP, QUEEN) {
+            count += (attacks_bb(BISHOP, sq, occupied) & enemies).popcount();
+            if count > 1 {
+                return false;
+            }
+        }
+        for sq in self.pieces_c(us) & self.pieces_pt2(ROOK, QUEEN) {
+            count += (attacks_bb(ROOK, sq, occupied) & enemies).popcount();
+            if count > 1 {
+                return false;
+            }
+        }
+
+        count == 1
+    }
+
     /// Tests whether the side to move has at least one quiet move (assuming no
     /// captures exist, or independently of captures).
     #[inline]
@@ -748,5 +816,46 @@ impl Position<Antichess> {
         self.game_ply -= 1;
 
         debug_assert_eq!(self.check(), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::movegen::MoveList;
+    use crate::position::Position;
+
+    #[test]
+    fn antichess_has_single_capture_matches_movelist() {
+        let fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w - - 0 1",
+            // Single standard pawn capture
+            "8/8/8/4p3/3P4/8/8/8 w - - 0 1",
+            // Two pawns capturing the same square
+            "8/8/8/3p4/2P1P3/8/8/8 w - - 0 1",
+            // Single capture-promotion (5 moves -> false)
+            "1r6/P7/8/8/8/8/8/7k w - - 0 1",
+            // Single en passant capture
+            "rnbqkbnr/ppp1pppp/8/3pP3/8/8/PPPP1PPP/RNBQKBNR w - d6 0 1",
+            // Two en passant captures
+            "8/8/8/2PpP3/8/8/8/8 w - d6 0 1",
+            // En passant + normal capture
+            "8/8/8/3pP3/8/8/4R3/4r3 w - d6 0 1",
+            // Queen attacking both diagonally and orthogonally
+            "8/8/4p3/3p4/4Q3/8/8/8 w - - 0 1",
+            // Multiple kings
+            "8/8/8/3k4/2K1K3/8/8/8 w - - 0 1",
+            // Single king capture
+            "8/8/8/3k4/2K5/8/8/8 w - - 0 1",
+            // Single knight capture
+            "8/8/8/4p3/8/3N4/8/8 w - - 0 1",
+        ];
+        for fen in fens {
+            let mut pos = Position::<Antichess>::new();
+            pos.set(fen, false).unwrap();
+            let ml = MoveList::new::<ALL>(&pos);
+            let expected = pos.antichess_has_captures() && ml.len() == 1;
+            assert_eq!(pos.antichess_has_single_capture(), expected, "{fen}");
+        }
     }
 }

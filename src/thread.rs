@@ -312,14 +312,13 @@ impl<V: Variant> ThreadPool<V> {
             }
         }
 
-        // Atomic ranks the winning moves by their distance to zeroing, as
-        // Atomic-Stockfish does, and chess ranks them equally, as Stockfish
-        // does.
+        // Atomic and Antichess rank winning moves by their distance to zeroing,
+        // while chess ranks them equally, as Stockfish does.
         let tb_config = V::tables(&sh.tablebases).rank_root_moves(
             &options.syzygy,
             &mut pos.clone(),
             &mut root_moves,
-            V::ATOMIC,
+            V::ATOMIC || V::ANTICHESS,
             &|| false,
         );
 

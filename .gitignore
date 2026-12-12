@@ -1,11 +1,9 @@
 /target/
-# The binaries that `make build`, `make evalspeed` and `make tablebases` copy here
+# The networks that `make net` downloads
+/nets/
+# The binary that `make build` copies here
 /varifish
 /varifish.exe
 /varifish.wasm
-/evalspeed
-/evalspeed.exe
-/tablebases
-/tablebases.exe
 # The browser build, from web/build.sh
 /web/dist/

@@ -315,6 +315,8 @@ impl FeatureTransformer {
             // The chunks go in pairs.
             const { assert!(NUM_OUTPUT_CHUNKS.is_multiple_of(2)) };
 
+            #[cfg(use_simd128)]
+            let (zero, ft_max) = (vec_set_16(0), vec_set_16(FT_MAX_VAL));
             #[cfg(not(any(use_neon, use_simd128)))]
             let (zero, ft_max) = (vec_zero(), vec_set_16(FT_MAX_VAL));
             const { assert!(FT_MAX_VAL == 255) };
@@ -394,23 +396,14 @@ impl FeatureTransformer {
                         vreinterpretq_s16_u8(pab)
                     };
 
-                    // WebAssembly has no mulhi, whose emulation multiplies
-                    // in 32 bits: the clipped values multiply as bytes
-                    // instead, as with NEON.
+                    // Clamp to 0..=255 and multiply in 16 bits, shifting right
+                    // by 9 before narrowing to bytes.
                     #[cfg(use_simd128)]
                     let result = {
-                        let mul0 = vec_packus_16(acc0a, acc0b);
-                        let mul1 = vec_packus_16(acc1a, acc1b);
-
-                        let low = u16x8_extmul_low_u8x16(mul0, mul1);
-                        let high = u16x8_extmul_high_u8x16(mul0, mul1);
-
-                        // As NEON's vuzp2: the high byte of each product
-                        #[rustfmt::skip]
-                        let merged = i8x16_shuffle::<
-                            1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31,
-                        >(low, high);
-                        u8x16_shr(merged, 1)
+                        let clamp = |v| vec_min_16(i16x8_max(v, zero), ft_max);
+                        let low = u16x8_shr(i16x8_mul(clamp(acc0a), clamp(acc1a)), 9);
+                        let high = u16x8_shr(i16x8_mul(clamp(acc0b), clamp(acc1b)), 9);
+                        vec_packus_16(low, high)
                     };
 
                     #[cfg(not(any(use_neon, use_simd128)))]

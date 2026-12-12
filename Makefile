@@ -110,14 +110,13 @@ endif
 # it runs where it is built, which may lack the ARCH's instructions, as a
 # runner without AVX-512 lacks those of x86-64-avx512.
 TARGET_DIR = target/$(ARCH)
-BUILD_TARGET = $(or $(TARGET),$(shell $(CARGO) -vV | sed -n 's/^host: //p'))
-CARGO_BUILD = VARIFISH_PEXT="$(PEXT)" RUSTFLAGS="$(RUSTFLAGS_ARCH)" $(CARGO) build --release --locked --target-dir $(TARGET_DIR) --target $(BUILD_TARGET)
+HOST_TARGET = $(shell $(CARGO) -vV | sed -n 's/^host: //p')
+BUILD_TARGET = $(or $(TARGET),$(HOST_TARGET))
+CARGO_FEATURES = $(if $(FEATURES),--features $(FEATURES))
+CARGO_BUILD = VARIFISH_PEXT="$(PEXT)" RUSTFLAGS="$(RUSTFLAGS_ARCH)" $(CARGO) build --release --locked --target-dir $(TARGET_DIR) --target $(BUILD_TARGET) $(CARGO_FEATURES)
 RELEASE_DIR = $(TARGET_DIR)/$(BUILD_TARGET)/release
-ifdef FEATURES
-	CARGO_BUILD += --features $(FEATURES)
-endif
 
-.PHONY: build bolt evalspeed tablebases net chess-net atomic-net 3check-net crazyhouse-net antichess-net clean help
+.PHONY: build bolt pgo net chess-net atomic-net 3check-net crazyhouse-net antichess-net clean help
 
 ifndef UNIVERSAL_ARCHES
 build:
@@ -128,14 +127,14 @@ else
 # varifish's library built once for each of UNIVERSAL_ARCHES, with that
 # ARCH's flags, as `make build` builds it, and its own -C metadata, so that
 # each is a crate of its own whose symbols do not collide; then
-# universal/main.rs, built for the baseline CPU, links them all and runs the
+# src/universal.rs, built for the baseline CPU, links them all and runs the
 # fastest the processor has. rustc links it with the release profile's
 # flags, as cargo would. `make -j` builds the libraries in parallel.
 UNIVERSAL_RUSTC ?= rustc
 UNIVERSAL_EXTERNS = $(foreach a,$(UNIVERSAL_ARCHES),--extern $(subst -,_,$(a))=$(TARGET_DIR)/$(a)/$(BUILD_TARGET)/release/libvarifish.rlib)
 UNIVERSAL_FEATURES = $(foreach a,$(UNIVERSAL_ARCHES),VARIFISH_FEATURES_$(subst -,_,$(a))="$(FEATURES_$(a))")
 UNIVERSAL_LINK = $(UNIVERSAL_FEATURES) $(UNIVERSAL_RUSTC) --edition=2024 --crate-name varifish \
-	--crate-type bin universal/main.rs -C opt-level=3 -C panic=abort -C lto=fat \
+	--crate-type bin src/universal.rs -C opt-level=3 -C panic=abort -C lto=fat \
 	-C codegen-units=1 -C strip=debuginfo --target $(BUILD_TARGET) \
 	$(RUSTFLAGS_ARCH) $(UNIVERSAL_LINK_FLAGS) $(UNIVERSAL_EXTERNS) -o $(UNIVERSAL_OUT)
 UNIVERSAL_OUT = $(TARGET_DIR)/$(EXE)
@@ -180,20 +179,22 @@ BOLT_FLAGS = -reorder-blocks=ext-tsp -reorder-functions=cdsort -split-functions 
 	-split-all-cold -split-eh -dyno-stats -icf=all -use-gnu-stack
 BOLT_ARCHES ?= $(UNIVERSAL_ARCHES)
 
-# The benches of one profiled run: $(1) the ARCH it runs, or none. Each
-# line ends early, with success, if the processor lacks that ARCH.
-BOLT_HAS = $(if $(1),VARIFISH_ARCH=$(1) $(RUN_PREFIX) $(BOLT_DIR)/instrumented quit > /dev/null 2>&1 || exit 0;)
-define BOLT_BENCHES
-	$(call BOLT_HAS,$(1)) printf 'setoption name EvalFile value %s\nbench\nquit\n' nets/$(CHESS_NET) \
-		| $(if $(1),VARIFISH_ARCH=$(1)) $(RUN_PREFIX) $(BOLT_DIR)/instrumented > $(BOLT_DIR)/$(if $(1),$(1)-)chess.txt 2>&1
-	$(call BOLT_HAS,$(1)) printf 'setoption name UCI_Variant value atomic\nsetoption name EvalFile value %s\nbench 16 1 17\nquit\n' nets/$(ATOMIC_NET) \
-		| $(if $(1),VARIFISH_ARCH=$(1)) $(RUN_PREFIX) $(BOLT_DIR)/instrumented > $(BOLT_DIR)/$(if $(1),$(1)-)atomic.txt 2>&1
-	$(call BOLT_HAS,$(1)) printf 'setoption name UCI_Variant value 3check\nsetoption name EvalFile value %s\nbench\nquit\n' nets/$(THREE_CHECK_NET) \
-		| $(if $(1),VARIFISH_ARCH=$(1)) $(RUN_PREFIX) $(BOLT_DIR)/instrumented > $(BOLT_DIR)/$(if $(1),$(1)-)3check.txt 2>&1
-	$(call BOLT_HAS,$(1)) printf 'setoption name UCI_Variant value crazyhouse\nsetoption name EvalFile value %s\nbench\nquit\n' nets/$(CRAZYHOUSE_NET) \
-		| $(if $(1),VARIFISH_ARCH=$(1)) $(RUN_PREFIX) $(BOLT_DIR)/instrumented > $(BOLT_DIR)/$(if $(1),$(1)-)crazyhouse.txt 2>&1
-	$(call BOLT_HAS,$(1)) printf 'setoption name UCI_Variant value antichess\nsetoption name EvalFile value %s\nbench\nquit\n' nets/$(ANTICHESS_NET) \
-		| $(if $(1),VARIFISH_ARCH=$(1)) $(RUN_PREFIX) $(BOLT_DIR)/instrumented > $(BOLT_DIR)/$(if $(1),$(1)-)antichess.txt 2>&1
+# The benches of one profiled run: $(1) the binary, $(2) the log directory,
+# $(3) the ARCH for VARIFISH_ARCH (or empty), $(4) extra env vars (or empty).
+# Each line ends early, with success, if the processor lacks that ARCH.
+PROFILE_HAS = $(if $(3),VARIFISH_ARCH=$(3) $(RUN_PREFIX) $(1) quit > /dev/null 2>&1 || exit 0;)
+PROFILE_RUN = $(4) $(if $(3),VARIFISH_ARCH=$(3)) $(RUN_PREFIX) $(1)
+define PROFILE_BENCHES
+	$(call PROFILE_HAS,$(1),$(2),$(3)) printf 'setoption name EvalFile value %s\nbench\nquit\n' nets/$(CHESS_NET) \
+		| $(call PROFILE_RUN,$(1),$(2),$(3),$(4)) > $(2)/$(if $(3),$(3)-)chess.txt 2>&1
+	$(call PROFILE_HAS,$(1),$(2),$(3)) printf 'setoption name UCI_Variant value atomic\nsetoption name EvalFile value %s\nbench 16 1 17\nquit\n' nets/$(ATOMIC_NET) \
+		| $(call PROFILE_RUN,$(1),$(2),$(3),$(4)) > $(2)/$(if $(3),$(3)-)atomic.txt 2>&1
+	$(call PROFILE_HAS,$(1),$(2),$(3)) printf 'setoption name UCI_Variant value 3check\nsetoption name EvalFile value %s\nbench\nquit\n' nets/$(THREE_CHECK_NET) \
+		| $(call PROFILE_RUN,$(1),$(2),$(3),$(4)) > $(2)/$(if $(3),$(3)-)3check.txt 2>&1
+	$(call PROFILE_HAS,$(1),$(2),$(3)) printf 'setoption name UCI_Variant value crazyhouse\nsetoption name EvalFile value %s\nbench\nquit\n' nets/$(CRAZYHOUSE_NET) \
+		| $(call PROFILE_RUN,$(1),$(2),$(3),$(4)) > $(2)/$(if $(3),$(3)-)crazyhouse.txt 2>&1
+	$(call PROFILE_HAS,$(1),$(2),$(3)) printf 'setoption name UCI_Variant value antichess\nsetoption name EvalFile value %s\nbench\nquit\n' nets/$(ANTICHESS_NET) \
+		| $(call PROFILE_RUN,$(1),$(2),$(3),$(4)) > $(2)/$(if $(3),$(3)-)antichess.txt 2>&1
 
 endef
 
@@ -217,36 +218,52 @@ endif
 	$(LLVM_BOLT) $(BOLT_INPUT) -instrument -o $(BOLT_DIR)/instrumented \
 		--instrumentation-file=$(CURDIR)/$(BOLT_DIR)/profile.fdata \
 		--instrumentation-file-append-pid > $(BOLT_DIR)/instrument.log
-	$(if $(UNIVERSAL_ARCHES),$(foreach a,$(BOLT_ARCHES),$(call BOLT_BENCHES,$(a))),$(call BOLT_BENCHES,))
+	$(if $(UNIVERSAL_ARCHES),$(foreach a,$(BOLT_ARCHES),$(call PROFILE_BENCHES,$(BOLT_DIR)/instrumented,$(BOLT_DIR),$(a),)),$(call PROFILE_BENCHES,$(BOLT_DIR)/instrumented,$(BOLT_DIR),,))
 	$(MERGE_FDATA) $(BOLT_DIR)/profile.fdata.*.fdata > $(BOLT_DIR)/merged.fdata 2> $(BOLT_DIR)/merge.log
 	$(LLVM_BOLT) $(BOLT_INPUT) -o $(EXE) \
 		-data=$(BOLT_DIR)/merged.fdata $(BOLT_FLAGS) > $(BOLT_DIR)/optimize.log
 
-# The examples: the evaluation timed along random walks, and the tablebases'
-# probes
-evalspeed: chess-net
-	$(CARGO_BUILD) --example evalspeed
-	cp $(RELEASE_DIR)/examples/evalspeed$(EXE_SUFFIX) evalspeed$(EXE_SUFFIX)
+# `make pgo` builds a single-ARCH binary with LLVM profile-guided optimization
+# from the same five variants' benches that `make bolt` runs. Needs the
+# toolchain's `llvm-tools` component (`rustup component add llvm-tools`) so
+# `llvm-profdata` matches rustc's LLVM version.
+RUSTC ?= rustc
+HOST_EXE_SUFFIX = $(if $(findstring windows,$(HOST_TARGET)),.exe)
+LLVM_PROFDATA ?= $(shell $(RUSTC) --print sysroot)/lib/rustlib/$(HOST_TARGET)/bin/llvm-profdata$(HOST_EXE_SUFFIX)
+PGO_DIR = target/$(ARCH)-pgo
+PGO_GEN_DIR = target/$(ARCH)-pgo-gen
+PGO_USE_DIR = target/$(ARCH)-pgo-use
 
-tablebases:
-	$(CARGO_BUILD) --example tablebases
-	cp $(RELEASE_DIR)/examples/tablebases$(EXE_SUFFIX) tablebases$(EXE_SUFFIX)
+pgo: net
+ifdef UNIVERSAL_ARCHES
+	$(error 'make pgo' only supports single-ARCH builds, not '$(ARCH)')
+endif
+	@test -x "$(LLVM_PROFDATA)" || { echo "llvm-profdata not found at $(LLVM_PROFDATA); install with: rustup component add llvm-tools" >&2; exit 1; }
+	rm -rf $(PGO_DIR)
+	mkdir -p $(PGO_DIR)
+	VARIFISH_PEXT="$(PEXT)" RUSTFLAGS="$(RUSTFLAGS_ARCH) -C profile-generate=$(CURDIR)/$(PGO_DIR)" \
+		$(CARGO) build --release --locked --target-dir $(PGO_GEN_DIR) --target $(BUILD_TARGET) $(CARGO_FEATURES)
+	$(call PROFILE_BENCHES,$(PGO_GEN_DIR)/$(BUILD_TARGET)/release/$(EXE),$(PGO_DIR),,LLVM_PROFILE_FILE=$(CURDIR)/$(PGO_DIR)/%p-%m.profraw)
+	"$(LLVM_PROFDATA)" merge -o $(PGO_DIR)/merged.profdata $(PGO_DIR)/*.profraw
+	VARIFISH_PEXT="$(PEXT)" RUSTFLAGS="$(RUSTFLAGS_ARCH) -C profile-use=$(CURDIR)/$(PGO_DIR)/merged.profdata" \
+		$(CARGO) build --release --locked --target-dir $(PGO_USE_DIR) --target $(BUILD_TARGET) $(CARGO_FEATURES)
+	cp $(PGO_USE_DIR)/$(BUILD_TARGET)/release/$(EXE) $(EXE)
 
 # The variants' networks, those src/evaluate.rs (chess's) and
 # src/nnue/atomic.rs, threecheck.rs, crazyhouse.rs and antichess.rs name,
 # which varifish's `networks` release has, each checked against its whole
 # SHA-256: the builds embed none, and `make bolt` profiles each variant's
-# bench on its own. Chess's is Stockfish's nn-cffaa7088d7d.nnue, unchanged.
-CHESS_NET = chess-cffaa7088d7d.nnue
-ATOMIC_NET = atomic-b0d279b9e021.nnue
+# bench on its own. Chess's is Stockfish's nn-6abd563d6cfa.nnue, unchanged.
+CHESS_NET = chess-6abd563d6cfa.nnue
+ATOMIC_NET = atomic-0a724ee71c74.nnue
 THREE_CHECK_NET = 3check-ae396b7e8123.nnue
 CRAZYHOUSE_NET = crazyhouse-b39a7a9b9831.nnue
-ANTICHESS_NET = antichess-9dde4091383a.nnue
-$(CHESS_NET)_SHA256 = cffaa7088d7df0b0399bab6b7cc9116f928262890d32f9d28cdfe8a118709ee4
-$(ATOMIC_NET)_SHA256 = b0d279b9e02158c73f0eca6f24603c11789e3e029e39715d351a54193920a638
+ANTICHESS_NET = antichess-f0223e0d8dbd.nnue
+$(CHESS_NET)_SHA256 = 6abd563d6cfaffd0d648c21bfd0417a90984907ea824c45cf21da6d211a708df
+$(ATOMIC_NET)_SHA256 = 0a724ee71c749e6f1345945e0079643e4df2c3bd0be6227a320d5edac31f8f3b
 $(THREE_CHECK_NET)_SHA256 = ae396b7e8123fd3923ecf781ef5b58b368303f404d41a7e5bc278d9941129dd1
 $(CRAZYHOUSE_NET)_SHA256 = b39a7a9b9831241fda4df559e151a754779adfa4801e78b873ef50656fb7f3ab
-$(ANTICHESS_NET)_SHA256 = 9dde4091383ab6c4b4421e7ab50c20a7ebf21b307a2589eb1f4d0e4a5beaf879
+$(ANTICHESS_NET)_SHA256 = f0223e0d8dbd8c41a4c031db48e57adfa04fbe955c55b38656a89f747575cef1
 VARIANT_NETS = $(CHESS_NET) $(ATOMIC_NET) $(THREE_CHECK_NET) $(CRAZYHOUSE_NET) $(ANTICHESS_NET)
 NETWORKS_URL = https://github.com/aiorla/varifish/releases/download/networks
 
@@ -258,6 +275,7 @@ crazyhouse-net: nets/$(CRAZYHOUSE_NET)
 antichess-net: nets/$(ANTICHESS_NET)
 
 $(addprefix nets/,$(VARIANT_NETS)): nets/%:
+	@mkdir -p nets
 	@echo "Downloading $(NETWORKS_URL)/$*"
 	@if curl -fsSL -o $@.part "$(NETWORKS_URL)/$*" && \
 		[ "$$( (sha256sum $@.part 2>/dev/null || shasum -a 256 $@.part) | cut -c1-64)" = "$($*_SHA256)" ]; then \
@@ -268,7 +286,7 @@ $(addprefix nets/,$(VARIANT_NETS)): nets/%:
 
 clean:
 	$(CARGO) clean
-	rm -f varifish varifish.exe varifish.wasm evalspeed evalspeed.exe tablebases tablebases.exe
+	rm -f varifish varifish.exe varifish.wasm
 
 help:
 	@echo "make net: download every variant's network into nets/, chess's included"
@@ -280,9 +298,9 @@ help:
 	@echo "  of the x86-64 or the ARMv8 builds the processor has)"
 	@echo "make bolt ARCH=<arch>: on Linux, the build laid out by BOLT from a profile"
 	@echo "  of the variants' benches (needs LLVM's bolt; RUN_PREFIX runs the profile)"
+	@echo "make pgo ARCH=<arch>: single-ARCH build with LLVM PGO from a profile of"
+	@echo "  the variants' benches (needs rustup's llvm-tools component)"
 	@echo "make chess-net, atomic-net, 3check-net, crazyhouse-net or antichess-net:"
 	@echo "  download that variant's network into nets/"
-	@echo "make evalspeed ARCH=<arch>: the example that times the evaluation"
-	@echo "make tablebases ARCH=<arch>: the example that prints the tablebases' probes"
 	@echo "TARGET=<Rust target> cross-compiles, as TARGET=aarch64-unknown-linux-gnu"
 	@echo "FEATURES=tune builds the search constants src/tune.rs lists as options"
