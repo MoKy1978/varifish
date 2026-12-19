@@ -1,6 +1,8 @@
 /target/
 # The networks that `make net` downloads
 /nets/
+/data/*.nnue
+/data/*.part.*
 # The binary that `make build` copies here
 /varifish
 /varifish.exe

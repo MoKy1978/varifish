@@ -50,6 +50,8 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
     const NUM_ACCUMS: usize = OUT / OUTPUT_SIMD_WIDTH;
     // If we're using high-latency dot product instructions, split the
     // accumulators into separate dependency chains and merge at the end.
+    // On AVX2/SSSE3 the dependency is a one-cycle packed add, so splitting
+    // does not hide the latency of the independent multiplies.
     // On Apple silicon, `sdot` has low latency and wide out-of-order issue,
     // so a single chain avoids remainder branches and extra register merges.
     #[cfg(sparse_input)]

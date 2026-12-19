@@ -22,14 +22,14 @@ use crate::score::Score;
 use crate::search::{InfoFull, InfoIteration, InfoShort, LimitsType};
 use crate::thread::lock;
 use crate::types::*;
-use crate::variant::{Antichess, Atomic, Chess, Crazyhouse, ThreeCheck, Variant, VariantKind};
+use crate::variant::{Variant, VariantKind, with_variant};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The engine's name, version and authors, for `uci` and the greeting.
 pub fn engine_info(to_uci: bool) -> String {
     format!(
-        "varifish {VERSION}{}the varifish and Stockfish developers (see AUTHORS)",
+        "varifish {VERSION}{}the varifish and Stockfish developers (see docs/AUTHORS)",
         if to_uci { "\nid author " } else { " by " }
     )
 }
@@ -390,19 +390,8 @@ impl UciEngine {
             sync_println(out, &format!("{}: {cnt}", move_to_uci(m, chess960)));
         };
 
-        let result = match variant {
-            VariantKind::Chess => perft::<Chess>(&fen, limits.perft, chess960, on_root_move),
-            VariantKind::Atomic => perft::<Atomic>(&fen, limits.perft, chess960, on_root_move),
-            VariantKind::ThreeCheck => {
-                perft::<ThreeCheck>(&fen, limits.perft, chess960, on_root_move)
-            }
-            VariantKind::Crazyhouse => {
-                perft::<Crazyhouse>(&fen, limits.perft, chess960, on_root_move)
-            }
-            VariantKind::Antichess => {
-                perft::<Antichess>(&fen, limits.perft, chess960, on_root_move)
-            }
-        };
+        let result =
+            with_variant!(variant, V => perft::<V>(&fen, limits.perft, chess960, on_root_move));
 
         match result {
             Ok(nodes) => {
@@ -471,11 +460,9 @@ const WIN_RATE_CHESS: ([f64; 4], [f64; 4]) = (
     [5.93832785, 15.61267078, -30.57816876, 69.63866711],
 );
 
-/// Atomic's, fitted by Stockfish's WDL_model on 17,922 of varifish's games
-/// with atomic-b0d279b9e021 at the long time control (kept for
-/// atomic-0a724ee71c74, which matches atomic-b0d279b9e021 within 0.5% on their
-/// shared LTC games): the mover wins half of such games at 360 on a full board,
-/// at 395 at 58 and at 552 at 17.
+/// Atomic's model was fitted on 17,922 long games with atomic-b0d279b9e021.
+/// The mover wins half the games at a value of 360 on a full board, 395
+/// at material 58 and 552 at 17.
 const WIN_RATE_ATOMIC: ([f64; 4], [f64; 4]) = (
     [-261.46420480, 803.95147110, -900.94914215, 753.53820466],
     [-99.25575605, 238.19540550, -150.67070761, 115.23634613],
@@ -668,6 +655,7 @@ mod tests {
     use crate::nnue::atomic::AtomicNetwork;
     use crate::nnue::eval_file::{EvalFile, Networks};
     use crate::nnue::network::Network as ChessNetwork;
+    use crate::variant::{Atomic, Chess};
 
     type Buffer = Arc<Mutex<Vec<u8>>>;
 
@@ -758,7 +746,7 @@ mod tests {
     }
 
     const NETWORK_INFO: &str = concat!(
-        "info string NNUE evaluation using chess-6abd563d6cfa.nnue \
+        "info string NNUE evaluation using chess-f12a5c2e781c.nnue \
          (135MiB, (131952, 1024, 32, 32, 1))\n",
         replica!()
     );
@@ -772,7 +760,7 @@ mod tests {
             out,
             format!(
                 "id name varifish {VERSION}\nid author the varifish and Stockfish developers \
-                 (see AUTHORS)\n\n\
+                 (see docs/AUTHORS)\n\n\
                  option name Threads type spin default 1 min 1 max {max_threads}\n\
                  option name Hash type spin default 16 min 1 max {MAX_HASH_MB}\n\
                  option name Clear Hash type button\n\
@@ -883,12 +871,12 @@ mod tests {
                 "readyok\n{}\
                  info string ERROR: Network evaluation parameters compatible with the engine \
                  must be available.\n\
-                 info string ERROR: The network file chess-6abd563d6cfa.nnue was not loaded \
+                 info string ERROR: The network file chess-f12a5c2e781c.nnue was not loaded \
                  successfully.\n\
                  info string ERROR: The UCI option EvalFile might need to specify the full \
                  path, including the directory name, to the network file.\n\
                  info string ERROR: The default net can be downloaded from: \
-                 https://github.com/aiorla/varifish/releases/download/networks/chess-6abd563d6cfa.nnue\n\
+                 https://github.com/aiorla/varifish/releases/download/networks/chess-f12a5c2e781c.nnue\n\
                  info string ERROR: The engine will be terminated now.\n",
                 go_info(1)
             )
@@ -1050,6 +1038,67 @@ mod tests {
     }
 
     #[test]
+    fn immediate_stop_keeps_a_move_in_each_reported_pv() {
+        let (mut engine, out, _) = engine_with_network();
+        for command in [
+            "setoption name MultiPV value 218",
+            "position fen r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 10",
+            "go infinite",
+            "stop",
+        ] {
+            assert!(matches!(engine.execute(command), Ok(true)));
+        }
+        engine.engine.wait_for_search_finished();
+        let out = text(&out);
+        let mut lines = out
+            .lines()
+            .filter(|s| s.starts_with("info depth ") && s.contains(" pv"))
+            .peekable();
+        assert!(lines.peek().is_some(), "{out}");
+        for line in lines {
+            assert!(
+                line.split_once(" pv")
+                    .is_some_and(|(_, pv)| !pv.trim().is_empty()),
+                "{line}"
+            );
+        }
+        assert!(out.contains("\nbestmove "), "{out}");
+    }
+
+    #[test]
+    fn stalemate_waits_for_stop_or_ponderhit() {
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Duration;
+
+        for (go, release) in [("go infinite", "stop"), ("go ponder", "ponderhit")] {
+            let (mut engine, _, _) = engine_with_network();
+            let (info, ready) = mpsc::channel();
+            let (best, moves) = mpsc::channel();
+            engine
+                .engine
+                .set_on_update_no_moves(Arc::new(move |_| info.send(()).unwrap()));
+            engine
+                .engine
+                .set_on_bestmove(Arc::new(move |mv, _| best.send(mv.to_owned()).unwrap()));
+            engine
+                .execute("position fen 7k/5Q2/6K1/8/8/8/8/8 b - - 0 1")
+                .unwrap();
+            engine.execute(go).unwrap();
+            // Wait for the worker to report the result before checking silence.
+            ready.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                moves.recv_timeout(Duration::from_millis(25)),
+                Err(RecvTimeoutError::Timeout),
+                "{go}"
+            );
+            engine.execute(release).unwrap();
+            let result = moves.recv_timeout(Duration::from_secs(5));
+            engine.engine.stop();
+            assert_eq!(result.unwrap(), "(none)", "{go}");
+        }
+    }
+
+    #[test]
     fn stop_ends_an_infinite_search() {
         let (mut engine, out, _) = engine_with_network();
         assert!(matches!(engine.execute("go infinite"), Ok(true)));
@@ -1109,7 +1158,7 @@ mod tests {
     const ATOMIC_NETWORK_INFO: &str = concat!(
         "info string NNUE evaluation using Atomic \
          FullThreats+PP_3Wide+K32H3 SFNNv20 \
-         atomic-0a724ee71c74.nnue (128MiB, (131952, 1024, 32, 32, 1))\n",
+         atomic-dc08d904010e.nnue (128MiB, (131952, 1024, 32, 32, 1))\n",
         replica!()
     );
 
@@ -1141,12 +1190,12 @@ mod tests {
                 "{}\
                  info string ERROR: Network evaluation parameters compatible with the engine \
                  must be available.\n\
-                 info string ERROR: The network file atomic-0a724ee71c74.nnue was not loaded \
+                 info string ERROR: The network file atomic-dc08d904010e.nnue was not loaded \
                  successfully.\n\
                  info string ERROR: The UCI option EvalFile might need to specify the full \
                  path, including the directory name, to the network file.\n\
                  info string ERROR: The default net can be downloaded from: \
-                 https://github.com/aiorla/varifish/releases/download/networks/atomic-0a724ee71c74.nnue\n\
+                 https://github.com/aiorla/varifish/releases/download/networks/atomic-dc08d904010e.nnue\n\
                  info string ERROR: The engine will be terminated now.\n",
                 go_info(1)
             )

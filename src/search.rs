@@ -45,7 +45,7 @@ use crate::score::Score;
 use crate::syzygy::{ProbeState, SyzygyOptions, Tablebases, Tables, TbConfig};
 use crate::thread::ThreadHandle;
 use crate::timeman::TimeManagement;
-use crate::tt::TranspositionTable;
+use crate::tt::{TTData, TranspositionTable};
 use crate::types::*;
 use crate::uci::{move_to_uci, wdl};
 use crate::variant::Variant;
@@ -103,6 +103,17 @@ fn reductions_table(scale: i32) -> [i32; MOVE_LIST_SIZE] {
 #[inline(always)]
 fn to_corrected_static_eval(v: Value, cv: i32) -> Value {
     (v + cv / 131072).clamp(VALUE_TB_LOSS_IN_MAX_PLY + 1, VALUE_TB_WIN_IN_MAX_PLY - 1)
+}
+
+/// Consecutive plies evaluate from opposite sides. In check near the root
+/// we can inherit VALUE_NONE from before the root, so there is no comparison.
+#[inline(always)]
+fn static_eval_diff(previous: Value, current: Value) -> Value {
+    if is_valid(previous) && is_valid(current) {
+        previous + current
+    } else {
+        VALUE_ZERO
+    }
 }
 
 /// Add a small random component to draw evaluations to avoid 3-fold
@@ -391,6 +402,16 @@ impl RootMove {
 
     pub fn is_exact_loss(&self) -> bool {
         self.score != -VALUE_INFINITE && is_loss(self.score) && !self.is_inexact()
+    }
+
+    fn should_seek_mate(&self, root_in_tb: bool, threshold: Value) -> bool {
+        if root_in_tb {
+            // Each MultiPV line has its own tablebase result. A draw
+            // overrides even a large search score from the last iteration.
+            is_decisive(self.tb_score)
+        } else {
+            self.previous_score != -VALUE_INFINITE && self.previous_score.abs() >= threshold
+        }
     }
 
     pub fn unset_inexact(&mut self) {
@@ -1083,16 +1104,17 @@ impl Prefetcher for SearchPrefetch<'_> {
     #[inline(always)]
     fn prefetch<V: Variant>(&self, st: &StateInfo<V>, pc: Piece, to: Square) {
         prefetch(&self.histories.pawn_entry_at(st.pawn_key)[piece_to_index(pc, to)]);
-        prefetch(self.histories.correction_entry(st.pawn_key));
-        prefetch(self.histories.correction_entry(st.minor_piece_key));
-        prefetch(
-            self.histories
-                .correction_entry(st.non_pawn_key[WHITE.idx()]),
-        );
-        prefetch(
-            self.histories
-                .correction_entry(st.non_pawn_key[BLACK.idx()]),
-        );
+        // StateInfo omits the side bit that Position adds on lookup. The
+        // opponent of the moving piece will be on move in the child.
+        let side = (!pc.color()).0 as Key;
+        for key in [
+            st.pawn_key,
+            st.minor_piece_key,
+            st.non_pawn_key[WHITE.idx()],
+            st.non_pawn_key[BLACK.idx()],
+        ] {
+            prefetch(self.histories.correction_entry(key ^ side));
+        }
     }
 }
 
@@ -1613,9 +1635,8 @@ impl<V: Variant> Worker<V> {
                 alpha = (avg - delta).max(-VALUE_INFINITE);
                 beta = (avg + delta).min(VALUE_INFINITE);
 
-                let previous_score = self.root_moves[pv_idx].previous_score;
-                self.seek_mate = previous_score != -VALUE_INFINITE
-                    && previous_score.abs() >= seek_mate_threshold;
+                self.seek_mate = self.root_moves[pv_idx]
+                    .should_seek_mate(self.tb_config.root_in_tb, seek_mate_threshold);
 
                 // Start with a small aspiration window and, in the case of a
                 // fail high/low, enlarge the window progressively.
@@ -2060,7 +2081,8 @@ impl<V: Variant> Worker<V> {
         }
 
         if capture {
-            self.stack[ss].capture_entry = capture_entry_index(pos, mv, pos.threats_by(ALL_PIECES));
+            self.stack[ss].capture_entry =
+                capture_entry_index(pos, mv, pos.capture_history_threats());
         }
 
         increment(&self.counters.nodes);
@@ -2268,27 +2290,20 @@ impl<V: Variant> Worker<V> {
         let pos_key = pos.key();
         let (tt_hit, mut tt_data, tt_writer) = sh.tt.probe(pos_key);
 
+        debug_assert!(tt_hit || tt_data == TTData::MISS);
         self.stack[ss].tt_hit = tt_hit;
-        tt_data.mv = if root_node {
-            self.root_moves[self.pv_idx].pv[0]
-        } else if tt_hit {
-            tt_data.mv
-        } else {
-            Move::none()
-        };
-        tt_data.value = if tt_hit {
-            value_from_tt(
-                tt_data.value,
-                ply,
-                if V::CRAZYHOUSE { 0 } else { pos.rule50_count() },
-            )
-        } else {
-            VALUE_NONE
-        };
+        if root_node {
+            tt_data.mv = self.root_moves[self.pv_idx].pv[0];
+        }
+        tt_data.value = value_from_tt(
+            tt_data.value,
+            ply,
+            if V::CRAZYHOUSE { 0 } else { pos.rule50_count() },
+        );
         self.stack[ss].tt_pv = if excluded_move != Move::none() {
             self.stack[ss].tt_pv
         } else {
-            pv_node || (tt_hit && tt_data.is_pv)
+            pv_node || tt_data.is_pv
         };
         let tt_capture = tt_data.mv != Move::none() && pos.capture_stage(tt_data.mv);
         let antichess_forcing = V::ANTICHESS && pos.antichess_has_captures();
@@ -2362,8 +2377,9 @@ impl<V: Variant> Worker<V> {
         // used in various pruning heuristics. Similarly, opponentWorsening is
         // true if our static evaluation is better for us than at the last
         // ply.
+        let diff = static_eval_diff(self.stack[ss - 1].static_eval, self.stack[ss].static_eval);
         let mut improving = self.stack[ss].static_eval > self.stack[ss - 2].static_eval;
-        let opponent_worsening = self.stack[ss].static_eval > -self.stack[ss - 1].static_eval;
+        let opponent_worsening = diff > 0;
 
         // Hindsight adjustment of reductions based on static evaluation
         // difference
@@ -2371,10 +2387,7 @@ impl<V: Variant> Worker<V> {
             if prior_reduction >= 3 && !opponent_worsening {
                 depth += 1;
             }
-            if prior_reduction >= 2
-                && depth >= 2
-                && self.stack[ss].static_eval + self.stack[ss - 1].static_eval > 166
-            {
+            if prior_reduction >= 2 && depth >= 2 && diff > 166 {
                 depth -= 1;
             }
         }
@@ -2538,9 +2551,7 @@ impl<V: Variant> Worker<V> {
         if !self.stack[ss].in_check && !antichess_forcing {
             // Use static evaluation difference to improve quiet move ordering
             if prev_move.is_ok() && !self.stack[ss - 1].in_check && !prior_capture {
-                let eval_diff = (-(self.stack[ss - 1].static_eval + self.stack[ss].static_eval))
-                    .clamp(-191, 177)
-                    + 60;
+                let eval_diff = (-diff).clamp(-191, 177) + 60;
                 self.hist.main_history[(!us).idx()][prev_move.raw() as usize]
                     .update(eval_diff * 10);
                 if !tt_hit
@@ -2868,7 +2879,7 @@ impl<V: Variant> Worker<V> {
                     if !V::ANTICHESS {
                         let captured_piece = pos.piece_on(mv.to_sq());
                         let capt_hist = self.hist.capture_history
-                            [capture_entry_index(pos, mv, pos.threats_by(ALL_PIECES)) as usize]
+                            [capture_entry_index(pos, mv, pos.capture_history_threats()) as usize]
                             .get();
 
                         // Futility pruning for captures
@@ -3642,18 +3653,13 @@ impl<V: Variant> Worker<V> {
         let pos_key = pos.key();
         let (tt_hit, mut tt_data, tt_writer) = sh.tt.probe(pos_key);
 
+        debug_assert!(tt_hit || tt_data == TTData::MISS);
         self.stack[ss].tt_hit = tt_hit;
-        tt_data.mv = if tt_hit { tt_data.mv } else { Move::none() };
-        tt_data.value = if tt_hit {
-            value_from_tt(
-                tt_data.value,
-                ply,
-                if V::CRAZYHOUSE { 0 } else { pos.rule50_count() },
-            )
-        } else {
-            VALUE_NONE
-        };
-        let pv_hit = tt_hit && tt_data.is_pv;
+        tt_data.value = value_from_tt(
+            tt_data.value,
+            ply,
+            if V::CRAZYHOUSE { 0 } else { pos.rule50_count() },
+        );
 
         // In Atomic a cutoff or standing pat could hide a stalemate, which a
         // legal TT move proves at no cost that the position is not.
@@ -3909,7 +3915,7 @@ impl<V: Variant> Worker<V> {
         tt_writer.write(
             pos_key,
             value_to_tt(best_value, ply),
-            pv_hit,
+            tt_data.is_pv,
             if best_value >= beta {
                 BOUND_LOWER
             } else {
@@ -4058,7 +4064,7 @@ impl<V: Variant> Worker<V> {
     ) {
         let best_is_capture = pos.capture_stage(best_move);
         let threats = if best_is_capture || !captures_searched.is_empty() {
-            pos.threats_by(ALL_PIECES)
+            pos.capture_history_threats()
         } else {
             Bitboard::EMPTY
         };
@@ -4228,4 +4234,37 @@ fn report_best<V: Variant>(
 
     let bestmove = move_to_uci(best.root_moves[0].pv[0], chess960);
     (manager.updates.on_bestmove)(&bestmove, &ponder);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_static_evals_near_the_root_give_no_change() {
+        assert_eq!(static_eval_diff(VALUE_NONE, VALUE_NONE), 0);
+        assert_eq!(static_eval_diff(VALUE_NONE, 200), 0);
+        assert_eq!(static_eval_diff(-200, VALUE_NONE), 0);
+        assert_eq!(static_eval_diff(-200, 367), 167);
+        assert_eq!(static_eval_diff(200, -367), -167);
+    }
+
+    #[test]
+    fn seek_mate_uses_the_current_lines_table_score_only_at_a_probed_root() {
+        let mut mv = RootMove::new(Move::none());
+        for score in [-VALUE_TB, VALUE_TB] {
+            mv.tb_score = score;
+            assert!(mv.should_seek_mate(true, 1000));
+            assert!(!mv.should_seek_mate(false, 1000));
+        }
+        for score in [-2, VALUE_DRAW, 2] {
+            mv.tb_score = score;
+            for previous in [-1000, 1000] {
+                mv.previous_score = previous;
+                assert!(!mv.should_seek_mate(true, 1000));
+                assert!(mv.should_seek_mate(false, 1000));
+                assert!(!mv.should_seek_mate(false, 1001));
+            }
+        }
+    }
 }

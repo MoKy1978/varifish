@@ -2095,21 +2095,7 @@ mod tests {
         network
     }
 
-    /// A row of weights in the order of the accumulation's values, which
-    /// the rows are not kept in where they widen in pairs.
-    fn in_accumulation_order(row: &[i8]) -> Vec<i8> {
-        let row = row.to_vec();
-        #[cfg(use_paired_widening_add)]
-        let row = {
-            let mut row = row;
-            crate::nnue::feature_transformer::permute(
-                &mut row,
-                &crate::nnue::feature_transformer::INVERSE_WIDENING_PAIR_ORDER,
-            );
-            row
-        };
-        row
-    }
+    use crate::nnue::feature_transformer::in_accumulation_order;
 
     /// The accumulation of a perspective, summed anew from the biases and
     /// the weights of the active features.

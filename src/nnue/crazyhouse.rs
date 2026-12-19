@@ -26,8 +26,7 @@ use crate::position::{CrazyhouseState, HAND_TYPES, Position};
 use crate::types::*;
 use crate::variant::Crazyhouse;
 
-/// Default filename for Crazyhouse's dedicated SFNNv20 network, which the
-/// Makefile's `CRAZYHOUSE_NET` names too.
+/// Default filename for Crazyhouse's dedicated SFNNv20 network.
 pub const EVAL_FILE_DEFAULT_NAME: &str = "crazyhouse-b39a7a9b9831.nnue";
 
 /// What sets Crazyhouse's SFNNv20 networks apart from chess's: `"ZhNN"`.

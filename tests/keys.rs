@@ -107,3 +107,35 @@ fn antichess_states_hold_after_moves_are_undone() {
         "3r1n2/4P3/8/8/8/8/3p4/2B1R3 w - - 0 1",
     ]);
 }
+
+#[test]
+fn repetition_counts_back_to_the_nearest_match_until_a_null_move() {
+    fn check<V: Variant>() {
+        let mut pos = Position::<V>::from_fen("4k3/7p/8/8/8/8/P7/4K3 w - - 0 1", false).unwrap();
+        let key = pos.state().key;
+        let mut dirties = V::Dirties::default();
+        let mut cycle = |pos: &mut Position<V>, moves: &str, distance| {
+            for name in moves.split_whitespace() {
+                let mv = varifish::uci::to_move(pos, name);
+                assert!(mv.is_ok(), "{} {name}", V::NAME);
+                pos.make_move(mv, &mut dirties);
+            }
+            assert_eq!(pos.state().key, key, "{}", V::NAME);
+            assert_eq!(pos.state().repetition, distance, "{}", V::NAME);
+        };
+
+        cycle(&mut pos, "e1d1 e8d8 d1d2 d8d7 d2e1 d7e8", 6);
+        cycle(&mut pos, "e1f1 e8f8 f1e1 f8e8", -4);
+
+        // Return to the same board and side in six plies, including a pass.
+        pos.do_null_move();
+        assert_eq!(pos.state().repetition, 0, "{}", V::NAME);
+        cycle(&mut pos, "e8d8 e1d1 d8d7 d1e1 d7e8", 0);
+    }
+
+    check::<Chess>();
+    check::<Atomic>();
+    check::<ThreeCheck>();
+    check::<Crazyhouse>();
+    check::<Antichess>();
+}

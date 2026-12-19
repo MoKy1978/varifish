@@ -1049,28 +1049,8 @@ impl Position<Atomic> {
 
         st.piece_placement = pack_pieces(&self.board);
 
-        // The distance in plies to the previous occurrence of the same
-        // position, negative for a third occurrence, or zero if it did not
-        // occur since the last irreversible move. The piece placement, in
-        // addition to the key, makes it exact.
-        st.repetition = 0;
-        let end = st.rep_window;
-        if end >= 4 {
-            let mut i = 4;
-            while i <= end {
-                // SAFETY: `st.rep_window <= self.states.len()`, and `self.st()`
-                // is still the previous state (1 ply back from `st`).
-                let stp = unsafe { self.states.back((i - 1) as usize) };
-                if stp.key == st.key && stp.piece_placement == st.piece_placement {
-                    st.repetition = if stp.repetition != 0 { -i } else { i };
-                    break;
-                }
-                i += 2;
-            }
-        }
-
-        // SAFETY: `next_state_keys` was called above.
-        unsafe { self.push_next_state() };
+        // SAFETY: this is the pending state and the window grew by at most one ply.
+        unsafe { self.push_next_state(st) };
 
         debug_assert_eq!(self.check(), Ok(()));
     }
@@ -1732,6 +1712,25 @@ mod tests {
     use super::*;
     use crate::misc::Prng;
     use crate::movegen::ALL;
+
+    #[test]
+    fn picking_captures_leaves_the_attack_map_lazy() {
+        use crate::history::{SharedHistories, WorkerHistories};
+        use crate::movepick::MovePicker;
+
+        let pos = Position::<Atomic>::from_fen("7k/8/8/3pn3/8/8/8/K2R4 w - - 0 1", false).unwrap();
+        let shared = SharedHistories::new(1);
+        let h = WorkerHistories::new();
+        let mut mp = MovePicker::new(&pos, Move::none(), DEPTH_QS, [shared.continuation(0); 6], 0);
+        let cached = || pos.st().threats[ALL_PIECES.idx()].get();
+        assert!(cached().is_empty());
+        assert_eq!(
+            mp.next_move(&pos, &h, &shared),
+            Move::new(Square::D1, Square::D5)
+        );
+        assert!(cached().is_empty());
+        assert!(pos.threats_by(ALL_PIECES).any());
+    }
 
     #[test]
     fn blast_checks() {

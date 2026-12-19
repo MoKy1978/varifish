@@ -74,28 +74,32 @@ jobs:
       # chooses.
       - name: The benches
         run: |
-          bench() { # the build (none: the binary's choice), the variant, its network, the nodes
+          bench() { # the build (empty for auto), variant and expected nodes
+            local net
+            net=$(awk -v game="$2" '$1 == game {print $2}' data/networks.txt)
+            test -f "nets/$net"
             { [ "$2" = chess ] || echo "setoption name UCI_Variant value $2"
-              printf 'setoption name EvalFile value nets/%s\nbench\nquit\n' "$3"; } |
+              printf 'setoption name EvalFile value nets/%s\nbench\nquit\n' "$net"; } |
               VARIFISH_ARCH=$1 ./"$exe" > bench.txt 2>&1
-            grep -q "^Nodes searched  : $4$" bench.txt || { cat bench.txt; exit 1; }
-            echo "${1:-chosen} $2: $4 nodes"
+            grep -q "^Nodes searched  : $3$" bench.txt || { cat bench.txt; exit 1; }
+            echo "${1:-chosen} $2: $3 nodes"
           }
           for build in $(make -s universal-arches ARCH=${{ matrix.arch }}) ""; do
             if [ -n "$build" ] && ! VARIFISH_ARCH=$build ./"$exe" quit > /dev/null 2>&1; then
               echo "$build: not on this processor"; continue
             fi
-            bench "$build" chess chess-6abd563d6cfa.nnue 2429098
-            bench "$build" atomic atomic-0a724ee71c74.nnue 580748
-            bench "$build" 3check 3check-ae396b7e8123.nnue 291053
-            bench "$build" crazyhouse crazyhouse-b39a7a9b9831.nnue 557806
-            bench "$build" antichess antichess-f0223e0d8dbd.nnue 705080
+            bench "$build" chess 2447458
+            bench "$build" atomic 606497
+            bench "$build" 3check 291058
+            bench "$build" crazyhouse 546416
+            bench "$build" antichess 705080
           done
-      - name: The archive, with the license, the authors and the guide
+      - name: The archive, including the network downloader
         run: |
           name=varifish-$GITHUB_REF_NAME-${{ matrix.name }}
-          mkdir "$name"
-          cp "$exe" LICENSE AUTHORS README.md "$name"/
+          mkdir -p "$name/docs"
+          cp "$exe" LICENSE README.md data/fetch.sh data/networks.txt "$name"/
+          cp docs/USAGE.md docs/AUTHORS "$name/docs/"
           if [ "$RUNNER_OS" = Windows ]; then
             7z a "$name.zip" "$name"
             echo "archive=$name.zip" >> "$GITHUB_ENV"

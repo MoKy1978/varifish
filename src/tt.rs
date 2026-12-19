@@ -35,6 +35,17 @@ pub struct TTData {
     pub is_pv: bool,
 }
 
+impl TTData {
+    pub(crate) const MISS: Self = Self {
+        mv: Move::none(),
+        value: VALUE_NONE,
+        eval: VALUE_NONE,
+        depth: DEPTH_NONE,
+        bound: BOUND_NONE,
+        is_pv: false,
+    };
+}
+
 // TTEntry struct is the 8 bytes transposition table entry, defined as:
 //
 // depth       8 bit
@@ -315,8 +326,8 @@ impl TranspositionTable {
     /// The primary method: given a board position, we look up its entry in
     /// the table, and return
     ///  1) whether the entry already had data on this position
-    ///  2) a copy of the prior data, if any (may be self-inconsistent due to
-    ///     races)
+    ///  2) a copy of the prior data (possibly inconsistent due to races),
+    ///     or TTData::MISS on every miss
     ///  3) a writer to the entry
     ///
     /// The key is found if one of the cluster's entries holds its low 21
@@ -351,11 +362,12 @@ impl TranspositionTable {
             // This gap is the main place for read races.
             // After `read()` completes that copy is final, but may be
             // self-inconsistent.
-            return (
-                entry.is_occupied(),
-                entry.read(),
-                TTWriter { cluster, index: i },
-            );
+            let writer = TTWriter { cluster, index: i };
+            return if entry.is_occupied() {
+                (true, entry.read(), writer)
+            } else {
+                (false, TTData::MISS, writer)
+            };
         }
 
         // Find an entry to be replaced according to the replacement strategy
@@ -375,14 +387,7 @@ impl TranspositionTable {
 
         (
             false,
-            TTData {
-                mv: Move::none(),
-                value: VALUE_NONE,
-                eval: VALUE_NONE,
-                depth: DEPTH_NONE,
-                bound: BOUND_NONE,
-                is_pv: false,
-            },
+            TTData::MISS,
             TTWriter {
                 cluster,
                 index: replace,
@@ -450,6 +455,30 @@ mod tests {
             let hi = ((u128::from(a) * u128::from(b)) >> 64) as u64;
             assert_eq!(mul_hi64_by_halves(a, b), hi, "{a:#x} * {b:#x}");
         }
+    }
+
+    #[test]
+    fn a_matching_key_in_an_empty_slot_is_still_a_miss() {
+        let tt = table();
+        // A cleared cluster has zero key fragments, so only zero matches.
+        for key in [1, 0] {
+            let (hit, data, _) = tt.probe(key);
+            assert!(!hit);
+            assert_eq!(data.mv, Move::none());
+            assert_eq!(data.value, VALUE_NONE);
+            assert_eq!(data.eval, VALUE_NONE);
+            assert_eq!(data.depth, DEPTH_NONE);
+            assert_eq!(data.bound, BOUND_NONE);
+            assert!(!data.is_pv);
+        }
+
+        let (_, _, writer) = tt.probe(0);
+        let mv = Move::new(Square::E1, Square::E2);
+        writer.write(0, 123, true, BOUND_EXACT, 7, mv, 45, tt.generation());
+        let (hit, data, _) = tt.probe(0);
+        assert!(hit && data.is_pv);
+        assert_eq!(data.mv, mv);
+        assert_eq!(data.value, 123);
     }
 
     #[test]

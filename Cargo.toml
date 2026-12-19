@@ -1,17 +1,17 @@
 [package]
 name = "varifish"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.98"
 publish = false
-description = "A UCI engine for chess and its variants, translated from Stockfish"
+description = "A UCI chess engine written in Rust, ported from Stockfish. Supports Atomic, Antichess, Chess960, Crazyhouse and Three-check."
 license = "GPL-3.0-or-later"
 
 # The Stockfish commit whose chess varifish reproduces exactly, and the
 # Atomic-Stockfish commit whose Atomic rules and tablebase probes it
 # reproduces.
 [package.metadata.upstream]
-stockfish = "feb944e2d7a5549e46a7fa741422e2729b4be706"
+stockfish = "84eda064146c63fa3b75464ad423d6bffce4d659"
 atomic-stockfish = "00f68d61ddf1e5730956f51fcbfed1d072e54131"
 
 [dependencies]

@@ -9,6 +9,7 @@
 use std::sync::atomic::AtomicI16;
 use std::sync::atomic::Ordering::Relaxed;
 
+use crate::attacks::pseudo_attacks;
 use crate::bitboard::Bitboard;
 use crate::memory::{LargePageArray, LargePageBox};
 use crate::position::Position;
@@ -156,20 +157,29 @@ pub type LowPlyHistory = [[StatsEntry<7183>; UINT_16_HISTORY_SIZE]; LOW_PLY_HIST
 
 pub type CaptureHistoryEntry = StatsEntry<10692>;
 
-/// Number of `[piece][to][attacked to][captured piece type]` entries in
+/// Number of `[piece][to][flag][captured piece type]` entries in
 /// `CapturePieceToHistory`.
 pub const CAPTURE_HISTORY_NB: usize = PIECE_NB * SQUARE_NB * 2 * PIECE_TYPE_NB;
 
-/// CapturePieceToHistory is addressed by a move's `[piece][to][attacked to][captured piece type]`
-/// via `capture_entry_index`.
+/// Capture history indexed by `capture_entry_index`.
 pub type CapturePieceToHistory = [CaptureHistoryEntry; CAPTURE_HISTORY_NB];
 
-/// Flat index into `CapturePieceToHistory` for `m` on `pos` before the move.
+/// Flat index into `CapturePieceToHistory` before the move. Atomic uses
+/// the flag for extra enemy material in the blast. Other variants use it
+/// for an attacked destination.
 #[inline(always)]
 pub fn capture_entry_index<V: Variant>(pos: &Position<V>, m: Move, threats: Bitboard) -> u16 {
     let to = m.to_sq();
-    ((((pos.moved_piece(m).idx() * SQUARE_NB + to.idx()) * 2 + threats.has(to) as usize)
-        * PIECE_TYPE_NB)
+    let flag = if V::ATOMIC {
+        pos.capture(m)
+            && (pseudo_attacks(KING, to)
+                & pos.pieces_c(!pos.side_to_move())
+                & !pos.pieces_pt2(PAWN, KING))
+            .any()
+    } else {
+        threats.has(to)
+    };
+    ((((pos.moved_piece(m).idx() * SQUARE_NB + to.idx()) * 2 + flag as usize) * PIECE_TYPE_NB)
         + pos.piece_on(to).type_of().idx()) as u16
 }
 
@@ -391,6 +401,55 @@ impl SharedHistories {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::uci::to_move;
+    use crate::variant::{Atomic, Chess};
+
+    fn capture_bit<V: Variant>(fen: &str, uci: &str) -> bool {
+        let pos = Position::<V>::from_fen(fen, false).unwrap();
+        let mv = to_move(&pos, uci);
+        assert!(mv.is_ok(), "{fen} {uci}");
+        let index = capture_entry_index(&pos, mv, pos.capture_history_threats()) as usize;
+        assert_eq!(
+            index % PIECE_TYPE_NB,
+            pos.piece_on(mv.to_sq()).type_of().idx()
+        );
+        (index / PIECE_TYPE_NB) & 1 != 0
+    }
+
+    #[test]
+    fn atomic_capture_history_distinguishes_extra_enemy_material() {
+        // The knight on e5 explodes but does not defend d5. In the other
+        // position the defending pawn survives and the knight is our own.
+        let extra = "7k/8/8/3pn3/8/8/8/K2R4 w - - 0 1";
+        let defended = "7k/8/2p5/2Np4/8/8/8/K2R4 w - - 0 1";
+        assert!(capture_bit::<Atomic>(extra, "d1d5"));
+        assert!(!capture_bit::<Atomic>(defended, "d1d5"));
+        assert!(!capture_bit::<Chess>(extra, "d1d5"));
+        assert!(capture_bit::<Chess>(defended, "d1d5"));
+        // Taking a knight alone does not count it a second time.
+        assert!(!capture_bit::<Atomic>(
+            "7k/8/8/3n4/8/8/8/K2R4 w - - 0 1",
+            "d1d5"
+        ));
+    }
+
+    #[test]
+    fn atomic_capture_history_requires_an_explosion() {
+        // Black captures en passant on d3, exploding the bishop on e3.
+        assert!(capture_bit::<Atomic>(
+            "7k/8/8/8/3Pp3/4B3/8/K7 b - d3 0 1",
+            "e4d3"
+        ));
+        let promotion = "2nr3k/1P6/8/8/8/8/8/7K w - - 0 1";
+        assert!(capture_bit::<Atomic>(promotion, "b7c8n"));
+        // The picker scores quiet queen promotions alongside captures.
+        assert!(!capture_bit::<Atomic>(promotion, "b7b8q"));
+        // The search also consults capture history for a quiet check.
+        assert!(!capture_bit::<Atomic>(
+            "1n5k/8/8/8/8/8/8/K1R5 w - - 0 1",
+            "c1c8"
+        ));
+    }
 
     #[test]
     fn updates_approach_the_bonus_within_the_limit() {

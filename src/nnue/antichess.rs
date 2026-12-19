@@ -37,11 +37,9 @@ use crate::nnue::accumulator::{
 use crate::nnue::architecture::{L1, L2, L3, NetworkArchitecture};
 use crate::nnue::common::{Aligned, Reader, VERSION, write_i8s, write_i16s, write_u32};
 use crate::nnue::eval_file::NetworkFile;
-#[cfg(use_paired_widening_add)]
-use crate::nnue::feature_transformer::WIDENING_PAIR_ORDER;
 use crate::nnue::feature_transformer::{
     FeatureTransformer as ChessFeatureTransformer, INVERSE_PACKUS_EPI16_ORDER, PACKUS_EPI16_ORDER,
-    combine_hash, permute, unpermuted_weights,
+    combine_hash, permute,
 };
 use crate::nnue::features::pp_3wide::Pp3Wide;
 use crate::nnue::network::{
@@ -57,8 +55,7 @@ use crate::variant::Antichess;
 
 const _: () = assert!(DIMENSIONS == L1);
 
-/// Default filename for Antichess's dedicated SFNNv20 network, which the
-/// Makefile's `ANTICHESS_NET` names too.
+/// Default filename for Antichess's dedicated SFNNv20 network.
 pub const EVAL_FILE_DEFAULT_NAME: &str = "antichess-f0223e0d8dbd.nnue";
 
 /// What sets Antichess's SFNNv20 networks apart from other variants: `"Anti"`.
@@ -502,7 +499,7 @@ impl AntichessFeatureTransformer {
     }
 
     /// Reads feature transformer parameters from a network file and permutes
-    /// weights for the target's SIMD layout.
+    /// biases for the target's SIMD layout.
     pub fn read_parameters(&mut self, reader: &mut Reader) -> bool {
         reader.read_i16s(&mut self.biases.0);
         reader.read_i8s(&mut self.threat_weights.0);
@@ -510,7 +507,7 @@ impl AntichessFeatureTransformer {
         if !reader.good() {
             return false;
         }
-        self.permute_weights();
+        self.permute_biases();
         true
     }
 
@@ -520,22 +517,12 @@ impl AntichessFeatureTransformer {
         permute(&mut biases, &INVERSE_PACKUS_EPI16_ORDER);
         write_i16s(out, &biases);
 
-        let threats = unpermuted_weights(&self.threat_weights.0);
-        write_i8s(out, &threats);
-
-        let psq = unpermuted_weights(&self.psq_weights.0);
-        write_i8s(out, &psq);
+        write_i8s(out, &self.threat_weights.0);
+        write_i8s(out, &self.psq_weights.0);
     }
 
-    pub(crate) fn permute_weights(&mut self) {
+    fn permute_biases(&mut self) {
         permute(&mut self.biases.0, &PACKUS_EPI16_ORDER);
-        permute(&mut self.threat_weights.0, &PACKUS_EPI16_ORDER);
-        permute(&mut self.psq_weights.0, &PACKUS_EPI16_ORDER);
-        #[cfg(use_paired_widening_add)]
-        {
-            permute(&mut self.threat_weights.0, &WIDENING_PAIR_ORDER);
-            permute(&mut self.psq_weights.0, &WIDENING_PAIR_ORDER);
-        }
     }
 
     #[inline(always)]
@@ -1148,7 +1135,7 @@ mod tests {
         for w in &mut net.feature_transformer.psq_weights.0 {
             *w = ((rng.rand64() % 17) as i8) - 8;
         }
-        net.feature_transformer.permute_weights();
+        net.feature_transformer.permute_biases();
 
         // Write + read round-trip exercises full file serialization with non-zero weights
         // and verifies the non-zero network produces non-trivial accumulator sums.

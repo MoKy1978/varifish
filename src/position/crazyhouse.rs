@@ -483,29 +483,8 @@ impl Position<Crazyhouse> {
         self.set_extra_bitboards(st);
         st.piece_placement = pack_pieces(&self.board);
 
-        // In Crazyhouse captures and drops are reversible via pocket cycles,
-        // so scan repetitions back through `rep_window`, which only a null move
-        // resets.
-        st.repetition = 0;
-        let end = st.rep_window;
-        if end >= 4 {
-            let n = self.states.len();
-            let mut i = 4;
-            while i <= end {
-                let stp = &self.states[n - i as usize];
-                if stp.key == st.key
-                    && stp.piece_placement == st.piece_placement
-                    && stp.extra == st.extra
-                {
-                    st.repetition = if stp.repetition != 0 { -i } else { i };
-                    break;
-                }
-                i += 2;
-            }
-        }
-
-        // SAFETY: `next_state` was called above.
-        unsafe { self.push_next_state() };
+        // SAFETY: this is the pending state and the window grew by at most one ply.
+        unsafe { self.push_next_state(st) };
 
         debug_assert_eq!(self.check(), Ok(()));
 

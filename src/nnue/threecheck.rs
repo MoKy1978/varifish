@@ -25,8 +25,7 @@ use crate::position::{CHECK_STATES, Position};
 use crate::types::*;
 use crate::variant::ThreeCheck;
 
-/// Default filename for Three-check's dedicated SFNNv20 network, which the
-/// Makefile's `THREE_CHECK_NET` names too.
+/// Default filename for Three-check's dedicated SFNNv20 network.
 pub const EVAL_FILE_DEFAULT_NAME: &str = "3check-ae396b7e8123.nnue";
 
 /// What sets Three-check's SFNNv20 networks apart from chess's: `"3Chk"`.

@@ -69,38 +69,8 @@ const fn invert_permutation<const N: usize>(order: &[usize; N]) -> [usize; N] {
 
 pub(super) const INVERSE_PACKUS_EPI16_ORDER: [usize; 8] = invert_permutation(&PACKUS_EPI16_ORDER);
 
-/// The int8 weight rows are consumed one full vector register
-/// (size_of::<VecT>() bytes) at a time: unpack{lo,hi}_epi8 interleave the
-/// bytes of two rows and maddubs against a vector of ones sums each pair into
-/// an int16 lane. Both unpacks work within 128-bit lanes, so the int16
-/// results of a chunk come out with its 8-byte blocks in the order {0, 2, 4,
-/// 6, ...} (lo) and {1, 3, 5, 7, ...} (hi). Storing the 8-byte blocks of
-/// every chunk in this order at load time makes the two output registers
-/// hold consecutive accumulator lanes, so the accumulator layout is
-/// unchanged.
-#[cfg(use_paired_widening_add)]
-pub(super) const WIDENING_PAIR_ORDER: [usize; size_of::<VecT>() / 8] = {
-    const NUM_BLOCKS: usize = size_of::<VecT>() / 8;
-    let mut order = [0; NUM_BLOCKS];
-    let mut i = 0;
-    while i < NUM_BLOCKS {
-        order[i] = if i % 2 == 0 {
-            i / 2
-        } else {
-            NUM_BLOCKS / 2 + i / 2
-        };
-        i += 1;
-    }
-    order
-};
-
-#[cfg(use_paired_widening_add)]
-pub(super) const INVERSE_WIDENING_PAIR_ORDER: [usize; size_of::<VecT>() / 8] =
-    invert_permutation(&WIDENING_PAIR_ORDER);
-
 /// Divides `data` into chunks of N blocks of 8 values, and permutes the
-/// blocks of each by `order`: 16 bytes of the i16 biases, or 8 of the i8
-/// weights.
+/// blocks of each by `order`.
 pub(super) fn permute<T: Copy, const N: usize>(data: &mut [T], order: &[usize; N]) {
     const BLOCK_SIZE: usize = 8;
     let (blocks, rest) = data.as_chunks_mut::<BLOCK_SIZE>();
@@ -116,12 +86,13 @@ pub(super) fn permute<T: Copy, const N: usize>(data: &mut [T], order: &[usize; N
     }
 }
 
-/// The weights of `weights`, in the order of the network's file.
-pub(super) fn unpermuted_weights(weights: &[i8]) -> Vec<i8> {
-    let mut weights = weights.to_vec();
-    #[cfg(use_paired_widening_add)]
-    permute(&mut weights, &INVERSE_WIDENING_PAIR_ORDER);
-    permute(&mut weights, &INVERSE_PACKUS_EPI16_ORDER);
+// Paired widening unpacks the file's i8 rows into exactly the order
+// needed by packus. All other targets have an identity packing order.
+// Only i16 biases need reordering when loading or writing a network.
+#[cfg(test)]
+pub(super) fn in_accumulation_order(row: &[i8]) -> Vec<i8> {
+    let mut weights = row.to_vec();
+    permute(&mut weights, &PACKUS_EPI16_ORDER);
     weights
 }
 
@@ -166,18 +137,6 @@ impl FeatureTransformer {
             [..PSQ_BLOCK_DIMENSIONS * HALF_DIMENSIONS]
     }
 
-    fn permute_weights(&mut self) {
-        permute(&mut self.biases.0, &PACKUS_EPI16_ORDER);
-        permute(&mut self.weights.0, &PACKUS_EPI16_ORDER);
-        permute(&mut self.threat_and_pp_weights.0, &PACKUS_EPI16_ORDER);
-
-        #[cfg(use_paired_widening_add)]
-        {
-            permute(&mut self.weights.0, &WIDENING_PAIR_ORDER);
-            permute(&mut self.threat_and_pp_weights.0, &WIDENING_PAIR_ORDER);
-        }
-    }
-
     /// Read network parameters
     pub fn read_parameters(&mut self, reader: &mut Reader) -> bool {
         reader.read_i16s(&mut self.biases.0);
@@ -191,7 +150,7 @@ impl FeatureTransformer {
 
         reader.read_i8s(&mut self.weights.0);
 
-        self.permute_weights();
+        permute(&mut self.biases.0, &PACKUS_EPI16_ORDER);
 
         reader.good()
     }
@@ -202,11 +161,8 @@ impl FeatureTransformer {
         permute(&mut biases, &INVERSE_PACKUS_EPI16_ORDER);
         write_i16s(out, &biases);
 
-        let threat_and_pp_weights = unpermuted_weights(&self.threat_and_pp_weights.0);
-        write_i8s(out, &threat_and_pp_weights);
-        drop(threat_and_pp_weights);
-
-        write_i8s(out, &unpermuted_weights(&self.weights.0));
+        write_i8s(out, &self.threat_and_pp_weights.0);
+        write_i8s(out, &self.weights.0);
     }
 
     /// Convert input features: writes `output` and returns it.
@@ -469,7 +425,7 @@ mod tests {
 
     #[cfg(use_paired_widening_add)]
     #[test]
-    fn weights_widened_in_pairs_come_out_in_order() {
+    fn paired_widening_matches_the_bias_order() {
         // Unpacking a vector's bytes works within 128-bit lanes: the low
         // halves of the lanes, then the high halves.
         let unpacked = |chunk: &[i8]| -> Vec<i8> {
@@ -479,16 +435,11 @@ mod tests {
             lo.chain(hi).copied().collect()
         };
         let original: Vec<i8> = (0..=127).collect();
-        let mut weights = original.clone();
-        permute(&mut weights, &WIDENING_PAIR_ORDER);
-        let widened: Vec<i8> = weights
+        let widened: Vec<i8> = original
             .chunks(size_of::<VecT>())
             .flat_map(unpacked)
             .collect();
-        assert_eq!(widened, original);
-
-        permute(&mut weights, &INVERSE_WIDENING_PAIR_ORDER);
-        assert_eq!(weights, original);
+        assert_eq!(widened, in_accumulation_order(&original));
     }
 
     #[test]

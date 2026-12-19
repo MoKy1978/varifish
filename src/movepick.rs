@@ -194,6 +194,115 @@ impl MoveSorter {
     }
 }
 
+/// Rank up to 32 qualifying moves. Unused lanes contain i32::MIN.
+#[cfg(all(vector, not(use_avx512)))]
+struct MoveSorter;
+
+#[cfg(all(vector, not(use_avx512)))]
+impl MoveSorter {
+    // Keep index comparisons and counts in 32-bit lanes until the final
+    // sum. With scalar comparisons LLVM can emulate popcount on SSE2.
+    #[cfg(use_sse2)]
+    #[inline(always)]
+    fn rank<const N: usize>(values: &[i32; 32], i: usize, value: i32) -> usize {
+        #[cfg(not(use_avx2))]
+        use std::arch::x86_64::{
+            _mm_add_epi32 as add, _mm_cmpgt_epi32 as gt, _mm_loadu_si128 as load,
+            _mm_set1_epi32 as splat, _mm_setzero_si128 as zero, _mm_sub_epi32 as sub,
+        };
+        #[cfg(use_avx2)]
+        use std::arch::x86_64::{
+            _mm256_add_epi32 as add, _mm256_cmpgt_epi32 as gt, _mm256_loadu_si256 as load,
+            _mm256_set1_epi32 as splat, _mm256_setzero_si256 as zero, _mm256_sub_epi32 as sub,
+        };
+
+        const LANES: usize = if cfg!(use_avx2) { 8 } else { 4 };
+        const { assert!(N <= 32 && N.is_multiple_of(LANES)) };
+        let indices = std::array::from_fn::<_, 32, _>(|j| j as i32);
+        // SAFETY: the build targets SSE2 or AVX2. Each unaligned load
+        // reads LANES i32s within the first N elements of either array.
+        unsafe {
+            let score = splat(value);
+            let index = splat(i as i32);
+            let mut above = zero();
+            for j in (0..N).step_by(LANES) {
+                let scores = load(values.as_ptr().add(j).cast());
+                let earlier = gt(index, load(indices.as_ptr().add(j).cast()));
+                // A true comparison gives -1. Earlier moves win ties.
+                above = sub(above, gt(scores, add(score, earlier)));
+            }
+            // Reduce the counters in registers, folding AVX2 to four lanes first.
+            use std::arch::x86_64::*;
+            #[cfg(use_avx2)]
+            let above = _mm_add_epi32(
+                _mm256_castsi256_si128(above),
+                _mm256_extracti128_si256::<1>(above),
+            );
+            let pairs = _mm_add_epi32(above, _mm_srli_si128::<8>(above));
+            _mm_cvtsi128_si32(_mm_add_epi32(pairs, _mm_srli_si128::<4>(pairs))) as usize
+        }
+    }
+
+    #[cfg(not(use_sse2))]
+    #[inline(always)]
+    fn rank<const N: usize>(values: &[i32; 32], i: usize, value: i32) -> usize {
+        let mut rank = 0;
+        for (j, &other) in values[..N].iter().enumerate() {
+            rank += u32::from(other > value - i32::from(j < i));
+        }
+        rank as usize
+    }
+
+    #[inline(always)]
+    fn write_ranked<const N: usize>(values: &[i32; 32], src: &[ExtMove], dst: &mut [ExtMove]) {
+        for (i, &value) in values[..src.len()].iter().enumerate() {
+            debug_assert!(value > i32::MIN);
+            let rank = Self::rank::<N>(values, i, value);
+            // SAFETY: the two slices are disjoint. Copy all eight bytes
+            // (including padding) in one move.
+            unsafe { std::ptr::copy_nonoverlapping(&src[i], &mut dst[rank], 1) };
+        }
+    }
+
+    #[inline(always)]
+    fn sort_head(moves: &mut [ExtMove], limit: i32) -> (usize, usize) {
+        let mut values = [i32::MIN; 32];
+        let mut picked = [MaybeUninit::<ExtMove>::uninit(); 32];
+        let mut n = 0;
+        let mut p = 0;
+        while p < moves.len() && n < 32 {
+            let value = moves[p].value;
+            let keep = value >= limit;
+            values[n] = value;
+            // SAFETY: n <= p < moves.len() and n < 32. Copy the full
+            // ExtMove, including padding. The second copy can be a self-copy.
+            unsafe {
+                let base = moves.as_mut_ptr();
+                let current = base.add(p);
+                std::ptr::copy_nonoverlapping(current, picked[n].as_mut_ptr(), 1);
+                // Preserve the insertion sort's order even below the limit.
+                let from = if keep { n } else { p };
+                std::ptr::copy(base.add(from), current, 1);
+            }
+            n += usize::from(keep);
+            p += 1;
+        }
+        // A final rejected move may have overwritten the first unused lane.
+        if n < 32 {
+            values[n] = i32::MIN;
+        }
+        // SAFETY: n advances only after writing picked[n].
+        let src = unsafe { picked[..n].assume_init_ref() };
+        let dst = &mut moves[..n];
+        match n {
+            0..=8 => Self::write_ranked::<8>(&values, src, dst),
+            9..=16 => Self::write_ranked::<16>(&values, src, dst),
+            _ => Self::write_ranked::<32>(&values, src, dst),
+        }
+        (n, p)
+    }
+}
+
 /// Sort moves in descending order up to and including a given limit. The
 /// order of moves smaller than the limit is left unspecified.
 fn partial_insertion_sort(moves: &mut [ExtMove], limit: i32) {
@@ -203,11 +312,10 @@ fn partial_insertion_sort(moves: &mut [ExtMove], limit: i32) {
         return;
     }
 
-    // With AVX-512, the first sixteen moves of the limit are sorted in
-    // vectors, and the insertion sort sorts the rest.
-    #[cfg(use_avx512)]
+    // Sort the first qualifying moves in vectors, then insert the rest.
+    #[cfg(vector)]
     let (sorted_end_idx, start_idx) = MoveSorter::sort_head(moves, limit);
-    #[cfg(not(use_avx512))]
+    #[cfg(not(vector))]
     let (sorted_end_idx, start_idx) = (0, 0);
 
     // SAFETY: `sorted_end_idx <= start_idx <= len`, and every pointer access
@@ -410,7 +518,7 @@ impl<'a> MovePicker<'a> {
         }
 
         let threats = if T == CAPTURES && !ml.is_empty() {
-            pos.threats_by(ALL_PIECES)
+            pos.capture_history_threats()
         } else {
             Bitboard::EMPTY
         };
@@ -834,7 +942,7 @@ mod tests {
         assert_eq!(order, [1, 2, 3]);
     }
 
-    /// Stockfish's insertion sort, which the vectors of AVX-512 must match.
+    /// Stockfish's insertion sort, which every SIMD path must match.
     fn insertion_sort(moves: &mut [ExtMove], limit: i32) {
         let mut sorted_end = 0;
         for p in 0..moves.len() {
@@ -849,6 +957,38 @@ mod tests {
                 }
                 moves[q] = tmp;
             }
+        }
+    }
+
+    #[test]
+    fn partial_sort_matches_at_vector_boundaries_and_with_a_long_tail() {
+        for n in [0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 200] {
+            let mut values = Vec::new();
+            for i in 0..n {
+                values.push(i32::MIN + 1);
+                values.push([i32::MAX, 0, 7, 0][i % 4]);
+            }
+            values.extend([-1, -2]);
+            for limit in [i32::MIN, 0, i32::MAX] {
+                let mut actual = ext(&values);
+                let mut expected = actual.clone();
+                partial_insertion_sort(&mut actual, limit);
+                insertion_sort(&mut expected, limit);
+                assert_eq!(actual, expected, "n {n}, limit {limit}");
+            }
+        }
+    }
+
+    #[test]
+    fn tied_scores_keep_their_order_across_every_vector_lane() {
+        for count in 0..=33 {
+            // Include a rejected move after the last qualifying move.
+            let values: Vec<_> = (0..count).flat_map(|i| [-1 - i, 7]).chain([-40]).collect();
+            let mut actual = ext(&values);
+            let mut expected = actual.clone();
+            partial_insertion_sort(&mut actual, 7);
+            insertion_sort(&mut expected, 7);
+            assert_eq!(actual, expected, "count {count}");
         }
     }
 

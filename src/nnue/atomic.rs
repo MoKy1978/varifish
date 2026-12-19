@@ -28,7 +28,7 @@ pub use crate::nnue::feature_transformer::{PSQ_DIMENSIONS, THREAT_AND_PP_DIMENSI
 /// The network varifish's Atomic evaluates with by default, its own, in
 /// Stockfish's design, which is not embedded; named `atomic-` and the start
 /// of its SHA-256, as Stockfish names its networks
-pub const EVAL_FILE_DEFAULT_NAME: &str = "atomic-0a724ee71c74.nnue";
+pub const EVAL_FILE_DEFAULT_NAME: &str = "atomic-dc08d904010e.nnue";
 
 /// What sets the features of Atomic's networks apart from chess's: "Atom"
 pub const ATOMIC_HASH: u32 = 0x4174_6F6D;
@@ -315,21 +315,7 @@ mod tests {
         network
     }
 
-    /// A row of weights in the order of the accumulation's values, which
-    /// the rows are not kept in where they widen in pairs.
-    fn in_accumulation_order(row: &[i8]) -> Vec<i8> {
-        let row = row.to_vec();
-        #[cfg(use_paired_widening_add)]
-        let row = {
-            let mut row = row;
-            crate::nnue::feature_transformer::permute(
-                &mut row,
-                &crate::nnue::feature_transformer::INVERSE_WIDENING_PAIR_ORDER,
-            );
-            row
-        };
-        row
-    }
+    use crate::nnue::feature_transformer::in_accumulation_order;
 
     /// The accumulation of a perspective, summed anew from the biases and
     /// the weights of the active features.

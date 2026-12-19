@@ -1417,8 +1417,7 @@ impl<V: Variant> Position<V> {
         self.set_extra_bitboards(st);
 
         st.repetition = 0;
-        // SAFETY: `next_state` was called above.
-        unsafe { self.push_next_state() };
+        self.states.push();
 
         debug_assert_eq!(self.check(), Ok(()));
     }
@@ -1816,7 +1815,7 @@ impl<V: Variant> Position<V> {
     /// # Safety
     ///
     /// As for `next_state`, and the caller must write `rule50`, `rep_window`,
-    /// `castling_rights`, `ep_square`, `captured_piece`, and `repetition`.
+    /// `castling_rights`, `ep_square`, and `captured_piece`.
     #[inline(always)]
     unsafe fn next_state_keys<'a>(&mut self) -> &'a mut StateInfo<V> {
         // SAFETY: the bytes before `rule50`, within a state; the caller keeps
@@ -1832,7 +1831,8 @@ impl<V: Variant> Position<V> {
     ///
     /// # Safety
     ///
-    /// As for `next_state`.
+    /// As for `next_state`, but call `states.push()` directly after clearing
+    /// `repetition`. A null move starts a new repetition window.
     #[inline(always)]
     unsafe fn next_state_null<'a>(&mut self) -> &'a mut StateInfo<V> {
         // SAFETY: the bytes before `blockers_for_king`, within a state; the
@@ -1843,13 +1843,35 @@ impl<V: Variant> Position<V> {
         }
     }
 
-    /// Makes the state that `next_state` returned the current one.
+    /// Records a move's repetition distance before making its state current.
+    /// Zero means no match in the variant's window. A negative distance to
+    /// the nearest match marks a third or later occurrence.
     ///
     /// # Safety
     ///
-    /// `next_state` must have been called since `states` last changed.
+    /// `st` must be the pending state from `next_state` or `next_state_keys`,
+    /// with `st.rep_window <= self.states.len()`.
     #[inline(always)]
-    unsafe fn push_next_state(&mut self) {
+    unsafe fn push_next_state(&mut self, st: &mut StateInfo<V>) {
+        st.repetition = 0;
+        let end = st.rep_window;
+        if end >= 4 {
+            let mut i = 4;
+            while i <= end as usize {
+                // SAFETY: i <= rep_window <= states.len(). The current state is
+                // still one ply behind st, so i plies back from st is i - 1 here.
+                let prev = unsafe { self.states.back(i - 1) };
+                if prev.key == st.key
+                    && prev.piece_placement == st.piece_placement
+                    && V::same_extra(&prev.extra, &st.extra)
+                {
+                    let plies = i as i32;
+                    st.repetition = if prev.repetition != 0 { -plies } else { plies };
+                    break;
+                }
+                i += 2;
+            }
+        }
         self.states.push();
     }
 
@@ -2025,6 +2047,17 @@ impl<V: Variant> Position<V> {
             self.compute_threats();
         }
         threats.get(pt.idx()).map_or(Bitboard::EMPTY, Cell::get)
+    }
+
+    /// Atomic's capturer explodes. Its history does not need the attack
+    /// map, which a capture-only node might otherwise never build.
+    #[inline(always)]
+    pub(crate) fn capture_history_threats(&self) -> Bitboard {
+        if V::ATOMIC {
+            Bitboard::EMPTY
+        } else {
+            self.threats_by(ALL_PIECES)
+        }
     }
 
     /// The hash key, which changes as the 50-move counter grows so that
@@ -2899,31 +2932,8 @@ impl<V: Variant> Position<V> {
 
         st.piece_placement = pack_pieces(&self.board);
 
-        // The distance in plies to the previous occurrence of the same
-        // position, negative for a third occurrence, or zero if it did not
-        // occur since the last irreversible move. The piece placement, in
-        // addition to the key, makes it exact.
-        st.repetition = 0;
-        let end = st.rep_window;
-        if end >= 4 {
-            let mut i = 4;
-            while i <= end {
-                // SAFETY: `st.rep_window <= self.states.len()`, and `self.st()`
-                // is still the previous state (1 ply back from `st`).
-                let stp = unsafe { self.states.back((i - 1) as usize) };
-                if stp.key == st.key
-                    && stp.piece_placement == st.piece_placement
-                    && V::same_extra(&stp.extra, &st.extra)
-                {
-                    st.repetition = if stp.repetition != 0 { -i } else { i };
-                    break;
-                }
-                i += 2;
-            }
-        }
-
-        // SAFETY: `next_state_keys` was called above.
-        unsafe { self.push_next_state() };
+        // SAFETY: this is the pending state and the window grew by at most one ply.
+        unsafe { self.push_next_state(st) };
 
         debug_assert_eq!(self.check(), Ok(()));
 

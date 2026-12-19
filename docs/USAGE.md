@@ -1,0 +1,97 @@
+# Using varifish
+
+See the [README](../README.md#getting-started) for downloads and the
+network and UCI setting for each game. Standard chess works in UCI
+interfaces such as [En Croissant](https://encroissant.org),
+[Cute Chess](https://github.com/cutechess/cutechess),
+[Nibbler](https://github.com/rooklift/nibbler) and [Arena](http://www.playwitharena.de).
+
+## Game settings and notation
+
+Select the game in your GUI or set `UCI_Variant` directly. Three-check,
+Crazyhouse and Antichess play much more weakly without their networks.
+varifish warns you when starting a search with a fallback network.
+
+- **Chess960 (Fischer Random)** shares the chess network. Set
+  `UCI_Variant` to `chess` and `UCI_Chess960` to `true`. In UCI, a
+  castling move goes from the king’s square to the rook’s square.
+- [**Atomic**](https://lichess.org/variant/atomic) uses `atomic`.
+  Captures explode both pieces and all adjacent pieces except pawns.
+- [**Three-check**](https://lichess.org/variant/threeCheck) accepts the
+  remaining checks after the en passant field in FEN (`3+3` at the start,
+  as on Lichess) or checks delivered at the end (`+0+0`, as in XBoard).
+- [**Crazyhouse**](https://lichess.org/variant/crazyhouse) accepts pockets
+  in brackets (`[QNp]`) or after an extra slash (`/QNp`). A tilde (`~`)
+  marks a promoted piece. A pawn drop on e4 is `P@e4` in UCI.
+- [**Antichess**](https://lichess.org/variant/antichess) requires captures
+  whenever possible. There is no check or castling. Pawns can promote to a
+  king (`e7e8k`). Losing all your pieces or being stalemated wins.
+
+## Options
+
+varifish uses Stockfish’s UCI commands. These are the main options.
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `Threads` | 1 | The cores to search with. |
+| `Hash` | 16 | The memory for the search, in MB. |
+| `MultiPV` | 1 | The number of best lines to show. |
+| `UCI_Variant` | `chess` | `chess`, `atomic`, `3check`, `crazyhouse` or `antichess`. |
+| `UCI_Chess960` | `false` | Plays Chess960 (X-FEN / Shredder-FEN castling rights and king-to-rook castling moves). |
+| `UCI_ShowWDL` | `false` | Reports win, draw and loss chances in search output (chess and Atomic). |
+| `EvalFile` | empty | Path to a network file. Leave empty to use the game’s default network beside the program. |
+| `SyzygyPath` | empty | Syzygy tablebases: `.rtbw`/`.rtbz` for chess (up to 7 pieces), `.atbw`/`.atbz` for Atomic and `.gtbw`/`.stbw`/`.gtbz`/`.stbz` for Antichess (up to 6 pieces, which [Lichess offers](https://tablebase.lichess.ovh/tables/)); none for Three-check or Crazyhouse. |
+
+You can also pass a single command on the command line. For example,
+`./varifish bench` runs the benchmark with the chess network beside the program.
+
+## Building from source
+
+With `make`, `curl` and [Rust](https://rustup.rs):
+
+```sh
+make build chess-net
+printf 'setoption name EvalFile value nets/chess-f12a5c2e781c.nnue\nbench\nquit\n' | ./varifish
+```
+
+`make build` builds for this computer. `make chess-net` downloads the chess
+network into `nets/`. Use `make net` for all five or `make atomic-net`,
+`3check-net`, `crazyhouse-net` or `antichess-net` for one. Each target
+uses `data/fetch.sh` to check the files listed in `data/networks.txt`
+and replace any damaged ones.
+
+Run `make help` for other targets. Releases use `ARCH=x86-64-universal`
+or `ARCH=arm64-universal` to bundle builds for different CPUs. On Intel and
+AMD the builds range from `x86-64` to `x86-64-avx512icl`. ARM builds use
+`armv8` or `armv8-dotprod`. On Apple silicon, use `ARCH=apple-silicon`.
+`make bolt` optimises code layout on Linux with LLVM BOLT. `make pgo` uses
+LLVM profile-guided optimisation for one architecture, as on macOS.
+Install `llvm-tools` with `rustup component add llvm-tools` for PGO.
+Run `cargo test` for the test suite.
+
+## The browser build
+
+`web/build.sh` packages both WebAssembly builds (`ARCH=wasm32` for SIMD
+and `ARCH=wasm32-relaxed-simd` for relaxed SIMD) with `web/varifish.js`
+and its workers. The output directory defaults to `web/dist`.
+`manifest.json` lists each game's compressed files under `games`.
+
+```sh
+rustup target add wasm32-wasip1-threads
+make net
+web/build.sh \
+    --network chess=nets/chess-f12a5c2e781c.nnue \
+    --network atomic=nets/atomic-dc08d904010e.nnue \
+    --network 3check=nets/3check-ae396b7e8123.nnue \
+    --network crazyhouse=nets/crazyhouse-b39a7a9b9831.nnue \
+    --network antichess=nets/antichess-f0223e0d8dbd.nnue
+```
+
+Pass a different output directory as the last argument. `--tablebases DIR`
+includes Atomic's 3- and 4-piece `.atbw` files. Repeat `--share DIR` to reference
+identical files from a sibling build folder without copying them. See
+[web/varifish.js](https://github.com/aiorla/varifish/blob/main/web/varifish.js)
+for the JavaScript API. Because threads share memory, serve the page
+cross-origin isolated
+(`Cross-Origin-Opener-Policy: same-origin` and
+`Cross-Origin-Embedder-Policy: require-corp`).

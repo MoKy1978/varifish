@@ -214,11 +214,11 @@ const DTZ: usize = 1;
 const PIECE_TO_CHAR: &[u8; 16] = b" PNBRQK  pnbrqk ";
 
 const WDL_TO_VALUE: [Value; 5] = [
-    -VALUE_MATE + MAX_PLY + 1,
+    -VALUE_TB,
     VALUE_DRAW - 2,
     VALUE_DRAW,
     VALUE_DRAW + 2,
-    VALUE_MATE - MAX_PLY - 1,
+    VALUE_TB,
 ];
 
 /// Huffman symbols are 12 bits long.
@@ -978,8 +978,26 @@ pub struct Tables<V: Variant> {
     variant: PhantomData<V>,
 }
 
-/// Default 4K table for Chess/Atomic, indexed by key's 12 lsb.
+/// Default 4K table for chess and Atomic. Probes wrap, so one empty slot
+/// suffices. Antichess sizes its table from the files found instead.
 const HASH_SIZE: usize = 1 << 12;
+const _: () = {
+    // Multisets of up to five extra pieces of either colour, excluding KvK.
+    let types = COLOR_NB * (KING.0 - PAWN.0) as usize;
+    let mut combinations = 1;
+    let mut i = 1;
+    while i <= TBPIECES - 2 {
+        combinations = combinations * (types + i) / i;
+        i += 1;
+    }
+    assert!(combinations - 1 < HASH_SIZE);
+};
+
+#[inline]
+fn home_bucket(key: Key, mask: usize) -> usize {
+    // Bit zero is reserved for the side to move and clear in material keys.
+    (key >> 1) as usize & mask
+}
 
 impl<V: Variant> Default for Tables<V> {
     fn default() -> Self {
@@ -1278,9 +1296,9 @@ impl<V: Variant> Tables<V> {
 
     fn insert(&mut self, mut key: Key, i: u32) {
         let mask = self.hash_mask;
-        let mut home_bucket = key as u32 as usize & mask;
+        let mut home = home_bucket(key, mask);
         let mut entry = Some((key, i));
-        let mut bucket = home_bucket;
+        let mut bucket = home;
 
         for _ in 0..self.hash_table.len() {
             let other = self.hash_table[bucket];
@@ -1294,14 +1312,14 @@ impl<V: Variant> Tables<V> {
 
             // Robin Hood hashing: swap if the existing entry is closer to its
             // home bucket than the entry being inserted.
-            let other_home_bucket = other_key as u32 as usize & mask;
-            let cur_dist = bucket.wrapping_sub(home_bucket) & mask;
+            let other_home_bucket = home_bucket(other_key, mask);
+            let cur_dist = bucket.wrapping_sub(home) & mask;
             let other_dist = bucket.wrapping_sub(other_home_bucket) & mask;
             if other_dist < cur_dist {
                 self.hash_table[bucket] = entry;
                 entry = other;
                 key = other_key;
-                home_bucket = other_home_bucket;
+                home = other_home_bucket;
             }
             bucket = (bucket + 1) & mask;
         }
@@ -1315,7 +1333,7 @@ impl<V: Variant> Tables<V> {
         }
 
         let mask = self.hash_mask;
-        let mut bucket = key as u32 as usize & mask;
+        let mut bucket = home_bucket(key, mask);
         loop {
             match self.hash_table[bucket] {
                 Some((k, i)) if k == key => return Some(&self.tables[i as usize]),
@@ -2019,7 +2037,7 @@ impl<V: Variant> Tables<V> {
             // least 1 cp to cursed wins and let it grow to 49 cp as the
             // positions gets closer to a real win.
             m.tb_score = if r >= bound {
-                VALUE_MATE - MAX_PLY - 1
+                VALUE_TB
             } else if r > 0 {
                 (3.max(r - (MAX_DTZ / 2 - 200)) * PAWN_VALUE) / 200
             } else if r == 0 {
@@ -2027,7 +2045,7 @@ impl<V: Variant> Tables<V> {
             } else if r > -bound {
                 ((-3).min(r + (MAX_DTZ / 2 - 200)) * PAWN_VALUE) / 200
             } else {
-                -VALUE_MATE + MAX_PLY + 1
+                -VALUE_TB
             };
         }
 
@@ -3222,6 +3240,27 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn material_buckets_use_both_parities_and_wrap() {
+        let mut tables = Tables::<Chess> {
+            hash_table: vec![None; 8],
+            hash_mask: 7,
+            ..Default::default()
+        };
+        // Two keys start in the last bucket. The second displaces the
+        // key at zero and must still be found after wrapping.
+        for (i, key) in [14, 0, 30, 2].into_iter().enumerate() {
+            tables.tables.push(TbTable::new("KRvK", [None, None]));
+            tables.insert(key, i as u32);
+        }
+        assert_eq!(tables.hash_table[7], Some((14, 0)));
+        assert_eq!(tables.hash_table[0], Some((30, 2)));
+        for (i, key) in [14, 0, 30, 2].into_iter().enumerate() {
+            assert!(std::ptr::eq(tables.get(key).unwrap(), &tables.tables[i]));
+        }
+        assert!(tables.get(46).is_none());
+    }
 
     /// Two kings' squares as a probe mirrors them: the first into the
     /// a1-d1-d4 triangle and, when it is on the a1-h8 diagonal, the second

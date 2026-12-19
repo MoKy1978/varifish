@@ -27,7 +27,7 @@ use crate::syzygy::{ProbeState, SyzygyOptions};
 use crate::thread::ThreadPool;
 use crate::types::*;
 use crate::uci::to_move;
-use crate::variant::{Antichess, Atomic, Chess, Crazyhouse, ThreeCheck, Variant, VariantKind};
+use crate::variant::{self, Variant, VariantKind};
 
 /// The largest transposition table, in MB
 pub const MAX_HASH_MB: i32 = if cfg!(target_pointer_width = "64") {
@@ -78,50 +78,38 @@ impl<V: Variant> Game<V> {
     }
 }
 
-/// The game of the variant that UCI_Variant names.
-enum AnyGame {
-    Chess(Game<Chess>),
-    Atomic(Game<Atomic>),
-    ThreeCheck(Game<ThreeCheck>),
-    Crazyhouse(Game<Crazyhouse>),
-    Antichess(Game<Antichess>),
-}
+macro_rules! define_games {
+    ($($kind:ident => $field:ident,)+) => {
+        /// The game of the variant that UCI_Variant names.
+        enum AnyGame {
+            $($kind(Game<variant::$kind>),)+
+        }
 
-/// Evaluates `$body` with `$g` bound to the game, whatever its variant, so
-/// that the body compiles for each variant.
-macro_rules! with_game {
-    ($game:expr, $g:ident => $body:expr) => {
-        match $game {
-            AnyGame::Chess($g) => $body,
-            AnyGame::Atomic($g) => $body,
-            AnyGame::ThreeCheck($g) => $body,
-            AnyGame::Crazyhouse($g) => $body,
-            AnyGame::Antichess($g) => $body,
+        impl AnyGame {
+            fn new(variant: VariantKind, chess960: bool) -> Self {
+                match variant {
+                    $(VariantKind::$kind => Self::$kind(Game::new(chess960)),)+
+                }
+            }
+
+            fn variant(&self) -> VariantKind {
+                match self {
+                    $(Self::$kind(_) => VariantKind::$kind,)+
+                }
+            }
+        }
+
+        // Bind the typed game so the body compiles for each variant.
+        macro_rules! with_game {
+            ($game:expr, $g:ident => $body:expr) => {
+                match $game {
+                    $(AnyGame::$kind($g) => $body,)+
+                }
+            };
         }
     };
 }
-
-impl AnyGame {
-    fn new(variant: VariantKind, chess960: bool) -> AnyGame {
-        match variant {
-            VariantKind::Chess => AnyGame::Chess(Game::new(chess960)),
-            VariantKind::Atomic => AnyGame::Atomic(Game::new(chess960)),
-            VariantKind::ThreeCheck => AnyGame::ThreeCheck(Game::new(chess960)),
-            VariantKind::Crazyhouse => AnyGame::Crazyhouse(Game::new(chess960)),
-            VariantKind::Antichess => AnyGame::Antichess(Game::new(chess960)),
-        }
-    }
-
-    fn variant(&self) -> VariantKind {
-        match self {
-            AnyGame::Chess(_) => VariantKind::Chess,
-            AnyGame::Atomic(_) => VariantKind::Atomic,
-            AnyGame::ThreeCheck(_) => VariantKind::ThreeCheck,
-            AnyGame::Crazyhouse(_) => VariantKind::Crazyhouse,
-            AnyGame::Antichess(_) => VariantKind::Antichess,
-        }
-    }
-}
+variant::variants!(define_games);
 
 pub struct Engine {
     binary_directory: PathBuf,

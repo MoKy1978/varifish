@@ -225,34 +225,53 @@ pub struct Crazyhouse;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Antichess;
 
-/// A variant chosen at run time, as UCI_Variant names it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum VariantKind {
-    #[default]
-    Chess,
-    Atomic,
-    ThreeCheck,
-    Crazyhouse,
-    Antichess,
+// UCI order, with the default first. Each variant has a typed game in
+// the engine and a field of its own in Networks.
+macro_rules! variants {
+    ($define:ident) => {
+        $define! {
+            Chess => chess,
+            Atomic => atomic,
+            ThreeCheck => threecheck,
+            Crazyhouse => crazyhouse,
+            Antichess => antichess,
+        }
+    };
 }
+pub(crate) use variants;
+
+macro_rules! define_kinds {
+    ($($kind:ident => $field:ident,)+) => {
+        /// A variant chosen at run time, as UCI_Variant names it.
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        pub enum VariantKind {
+            #[default]
+            $($kind,)+
+        }
+
+        impl VariantKind {
+            pub const ALL: [Self; [$(Self::$kind),+].len()] = [$(Self::$kind),+];
+        }
+
+        // Dispatch once at the UCI boundary, with V a concrete variant.
+        macro_rules! with_variant {
+            ($which:expr, $V:ident => $body:expr) => {
+                match $which {
+                    $(crate::variant::VariantKind::$kind => {
+                        type $V = crate::variant::$kind;
+                        $body
+                    })+
+                }
+            };
+        }
+    };
+}
+variants!(define_kinds);
+pub(crate) use with_variant;
 
 impl VariantKind {
-    pub const ALL: [VariantKind; 5] = [
-        VariantKind::Chess,
-        VariantKind::Atomic,
-        VariantKind::ThreeCheck,
-        VariantKind::Crazyhouse,
-        VariantKind::Antichess,
-    ];
-
     pub fn name(self) -> &'static str {
-        match self {
-            VariantKind::Chess => Chess::NAME,
-            VariantKind::Atomic => Atomic::NAME,
-            VariantKind::ThreeCheck => ThreeCheck::NAME,
-            VariantKind::Crazyhouse => Crazyhouse::NAME,
-            VariantKind::Antichess => Antichess::NAME,
-        }
+        with_variant!(self, V => V::NAME)
     }
 
     pub fn from_name(name: &str) -> Option<VariantKind> {
@@ -263,13 +282,7 @@ impl VariantKind {
 
     /// The commands and positions `bench` searches by default
     pub fn bench(self) -> &'static [&'static str] {
-        match self {
-            VariantKind::Chess => Chess::BENCH,
-            VariantKind::Atomic => Atomic::BENCH,
-            VariantKind::ThreeCheck => ThreeCheck::BENCH,
-            VariantKind::Crazyhouse => Crazyhouse::BENCH,
-            VariantKind::Antichess => Antichess::BENCH,
-        }
+        with_variant!(self, V => V::BENCH)
     }
 }
 

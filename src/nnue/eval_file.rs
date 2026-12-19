@@ -13,12 +13,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use super::antichess::AntichessNetwork;
-use super::atomic::AtomicNetwork;
-use super::crazyhouse::CrazyhouseNetwork;
-use super::network::Network as ChessNetwork;
-use super::threecheck::ThreeCheckNetwork;
 use crate::memory::LargePageBox;
 use crate::shm::SystemWideShared;
+use crate::variant::{self, Variant};
 
 /// A network as its file holds it.
 pub trait NetworkFile: Send + Sync + Sized + 'static {
@@ -225,36 +222,45 @@ impl UseNnue {
     }
 }
 
-/// The network of each variant.
-#[derive(Default)]
-pub struct Networks {
-    pub chess: EvalFile<ChessNetwork>,
-    pub atomic: EvalFile<AtomicNetwork>,
-    pub threecheck: EvalFile<ThreeCheckNetwork>,
-    pub crazyhouse: EvalFile<CrazyhouseNetwork>,
-    pub antichess: EvalFile<AntichessNetwork>,
+macro_rules! define_networks {
+    ($($kind:ident => $field:ident,)+) => {
+        /// The network of each variant.
+        #[derive(Default)]
+        pub struct Networks {
+            $(pub $field: EvalFile<<variant::$kind as Variant>::Network>,)+
+        }
+
+        impl Networks {
+            const DEFAULTS: &[&str] = &[
+                $(<variant::$kind as Variant>::Network::DEFAULT_NAME,)+
+            ];
+
+            fn load_defaults(&mut self, root_directory: &Path) {
+                $(self.$field.load(root_directory, Path::new(""));)+
+            }
+
+            /// Loads the network in `bytes` by the name `name` for any
+            /// variant that can read it.
+            pub fn load_bytes(&mut self, name: &Path, bytes: &[u8]) {
+                $(self.$field.load_bytes(name, bytes);)+
+            }
+
+            fn is_any_current(&self, path: &Path) -> bool {
+                $(self.$field.is_current(path))||+
+            }
+        }
+    };
 }
+variant::variants!(define_networks);
 
 impl Networks {
-    const DEFAULTS: [&'static str; 5] = [
-        <ChessNetwork>::DEFAULT_NAME,
-        AtomicNetwork::DEFAULT_NAME,
-        ThreeCheckNetwork::DEFAULT_NAME,
-        CrazyhouseNetwork::DEFAULT_NAME,
-        AntichessNetwork::DEFAULT_NAME,
-    ];
-
     /// Loads the network or networks EvalFile names, as EvalFile::load does,
     /// into the variant whose network the file holds: if EvalFile is empty,
     /// each variant's default network, and otherwise the file named, which
     /// is read once for all variants.
     pub fn load(&mut self, root_directory: &Path, eval_file_path: &Path) {
         if eval_file_path.as_os_str().is_empty() {
-            self.chess.load(root_directory, eval_file_path);
-            self.atomic.load(root_directory, eval_file_path);
-            self.threecheck.load(root_directory, eval_file_path);
-            self.crazyhouse.load(root_directory, eval_file_path);
-            self.antichess.load(root_directory, eval_file_path);
+            self.load_defaults(root_directory);
             return;
         }
 
@@ -268,24 +274,6 @@ impl Networks {
                 }
             }
         }
-    }
-
-    /// Loads the network in `bytes`, if they are one of any variant, by the
-    /// name `name`.
-    pub fn load_bytes(&mut self, name: &Path, bytes: &[u8]) {
-        self.chess.load_bytes(name, bytes);
-        self.atomic.load_bytes(name, bytes);
-        self.threecheck.load_bytes(name, bytes);
-        self.crazyhouse.load_bytes(name, bytes);
-        self.antichess.load_bytes(name, bytes);
-    }
-
-    fn is_any_current(&self, path: &Path) -> bool {
-        self.chess.is_current(path)
-            || self.atomic.is_current(path)
-            || self.threecheck.is_current(path)
-            || self.crazyhouse.is_current(path)
-            || self.antichess.is_current(path)
     }
 
     /// Checks that the network EvalFile names is loaded, and that the
@@ -386,6 +374,8 @@ impl Networks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nnue::atomic::AtomicNetwork;
+    use crate::nnue::network::Network as ChessNetwork;
 
     #[test]
     #[cfg_attr(target_os = "wasi", ignore = "WASI has no temporary directory")]

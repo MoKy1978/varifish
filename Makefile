@@ -184,16 +184,17 @@ BOLT_ARCHES ?= $(UNIVERSAL_ARCHES)
 # Each line ends early, with success, if the processor lacks that ARCH.
 PROFILE_HAS = $(if $(3),VARIFISH_ARCH=$(3) $(RUN_PREFIX) $(1) quit > /dev/null 2>&1 || exit 0;)
 PROFILE_RUN = $(4) $(if $(3),VARIFISH_ARCH=$(3)) $(RUN_PREFIX) $(1)
+network = nets/$(shell awk '$$1 == "$(1)" {print $$2}' data/networks.txt)
 define PROFILE_BENCHES
-	$(call PROFILE_HAS,$(1),$(2),$(3)) printf 'setoption name EvalFile value %s\nbench\nquit\n' nets/$(CHESS_NET) \
+	$(call PROFILE_HAS,$(1),$(2),$(3)) printf 'setoption name EvalFile value %s\nbench\nquit\n' $(call network,chess) \
 		| $(call PROFILE_RUN,$(1),$(2),$(3),$(4)) > $(2)/$(if $(3),$(3)-)chess.txt 2>&1
-	$(call PROFILE_HAS,$(1),$(2),$(3)) printf 'setoption name UCI_Variant value atomic\nsetoption name EvalFile value %s\nbench 16 1 17\nquit\n' nets/$(ATOMIC_NET) \
+	$(call PROFILE_HAS,$(1),$(2),$(3)) printf 'setoption name UCI_Variant value atomic\nsetoption name EvalFile value %s\nbench 16 1 17\nquit\n' $(call network,atomic) \
 		| $(call PROFILE_RUN,$(1),$(2),$(3),$(4)) > $(2)/$(if $(3),$(3)-)atomic.txt 2>&1
-	$(call PROFILE_HAS,$(1),$(2),$(3)) printf 'setoption name UCI_Variant value 3check\nsetoption name EvalFile value %s\nbench\nquit\n' nets/$(THREE_CHECK_NET) \
+	$(call PROFILE_HAS,$(1),$(2),$(3)) printf 'setoption name UCI_Variant value 3check\nsetoption name EvalFile value %s\nbench\nquit\n' $(call network,3check) \
 		| $(call PROFILE_RUN,$(1),$(2),$(3),$(4)) > $(2)/$(if $(3),$(3)-)3check.txt 2>&1
-	$(call PROFILE_HAS,$(1),$(2),$(3)) printf 'setoption name UCI_Variant value crazyhouse\nsetoption name EvalFile value %s\nbench\nquit\n' nets/$(CRAZYHOUSE_NET) \
+	$(call PROFILE_HAS,$(1),$(2),$(3)) printf 'setoption name UCI_Variant value crazyhouse\nsetoption name EvalFile value %s\nbench\nquit\n' $(call network,crazyhouse) \
 		| $(call PROFILE_RUN,$(1),$(2),$(3),$(4)) > $(2)/$(if $(3),$(3)-)crazyhouse.txt 2>&1
-	$(call PROFILE_HAS,$(1),$(2),$(3)) printf 'setoption name UCI_Variant value antichess\nsetoption name EvalFile value %s\nbench\nquit\n' nets/$(ANTICHESS_NET) \
+	$(call PROFILE_HAS,$(1),$(2),$(3)) printf 'setoption name UCI_Variant value antichess\nsetoption name EvalFile value %s\nbench\nquit\n' $(call network,antichess) \
 		| $(call PROFILE_RUN,$(1),$(2),$(3),$(4)) > $(2)/$(if $(3),$(3)-)antichess.txt 2>&1
 
 endef
@@ -249,40 +250,10 @@ endif
 		$(CARGO) build --release --locked --target-dir $(PGO_USE_DIR) --target $(BUILD_TARGET) $(CARGO_FEATURES)
 	cp $(PGO_USE_DIR)/$(BUILD_TARGET)/release/$(EXE) $(EXE)
 
-# The variants' networks, those src/evaluate.rs (chess's) and
-# src/nnue/atomic.rs, threecheck.rs, crazyhouse.rs and antichess.rs name,
-# which varifish's `networks` release has, each checked against its whole
-# SHA-256: the builds embed none, and `make bolt` profiles each variant's
-# bench on its own. Chess's is Stockfish's nn-6abd563d6cfa.nnue, unchanged.
-CHESS_NET = chess-6abd563d6cfa.nnue
-ATOMIC_NET = atomic-0a724ee71c74.nnue
-THREE_CHECK_NET = 3check-ae396b7e8123.nnue
-CRAZYHOUSE_NET = crazyhouse-b39a7a9b9831.nnue
-ANTICHESS_NET = antichess-f0223e0d8dbd.nnue
-$(CHESS_NET)_SHA256 = 6abd563d6cfaffd0d648c21bfd0417a90984907ea824c45cf21da6d211a708df
-$(ATOMIC_NET)_SHA256 = 0a724ee71c749e6f1345945e0079643e4df2c3bd0be6227a320d5edac31f8f3b
-$(THREE_CHECK_NET)_SHA256 = ae396b7e8123fd3923ecf781ef5b58b368303f404d41a7e5bc278d9941129dd1
-$(CRAZYHOUSE_NET)_SHA256 = b39a7a9b9831241fda4df559e151a754779adfa4801e78b873ef50656fb7f3ab
-$(ANTICHESS_NET)_SHA256 = f0223e0d8dbd8c41a4c031db48e57adfa04fbe955c55b38656a89f747575cef1
-VARIANT_NETS = $(CHESS_NET) $(ATOMIC_NET) $(THREE_CHECK_NET) $(CRAZYHOUSE_NET) $(ANTICHESS_NET)
-NETWORKS_URL = https://github.com/aiorla/varifish/releases/download/networks
-
-net: $(addprefix nets/,$(VARIANT_NETS))
-chess-net: nets/$(CHESS_NET)
-atomic-net: nets/$(ATOMIC_NET)
-3check-net: nets/$(THREE_CHECK_NET)
-crazyhouse-net: nets/$(CRAZYHOUSE_NET)
-antichess-net: nets/$(ANTICHESS_NET)
-
-$(addprefix nets/,$(VARIANT_NETS)): nets/%:
-	@mkdir -p nets
-	@echo "Downloading $(NETWORKS_URL)/$*"
-	@if curl -fsSL -o $@.part "$(NETWORKS_URL)/$*" && \
-		[ "$$( (sha256sum $@.part 2>/dev/null || shasum -a 256 $@.part) | cut -c1-64)" = "$($*_SHA256)" ]; then \
-		mv $@.part $@; \
-	else \
-		rm -f $@.part; echo "Failed to download $*" >&2; exit 1; \
-	fi
+# Each request checks the cached file too. NETWORKS_URL can point at a mirror.
+net: chess-net atomic-net 3check-net crazyhouse-net antichess-net
+chess-net atomic-net 3check-net crazyhouse-net antichess-net: %-net:
+	@VARIFISH_NETWORKS="$(or $(NETWORKS_URL),$(VARIFISH_NETWORKS))" sh data/fetch.sh nets $*
 
 clean:
 	$(CARGO) clean
