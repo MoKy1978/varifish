@@ -651,6 +651,34 @@ impl<V: Variant> Position<V> {
 
         self.atomic_ring_attacked(ring, our_ksq, !us)
     }
+
+    /// Squares from which a quiet move by each piece type threatens to explode
+    /// the opponent's king on the following move.
+    pub(crate) fn atomic_blast_check_squares(&self) -> [Bitboard; PIECE_TYPE_NB] {
+        let mut squares = [Bitboard::EMPTY; PIECE_TYPE_NB];
+        let us = self.side_to_move;
+        let them = !us;
+        if !self.has_king(us) || !self.has_king(them) {
+            return squares;
+        }
+
+        let targets = pseudo_attacks(KING, self.king_square(them))
+            & self.pieces_c(them)
+            & !pseudo_attacks(KING, self.king_square(us));
+        if targets.is_empty() {
+            return squares;
+        }
+
+        squares[PAWN.idx()] = pawn_attacks_bb(them, targets);
+        squares[KNIGHT.idx()] = knight_attacks_bb(targets);
+        let occ = self.pieces();
+        for s in targets {
+            squares[BISHOP.idx()] |= attacks_bb(BISHOP, s, occ);
+            squares[ROOK.idx()] |= attacks_bb(ROOK, s, occ);
+        }
+        squares[QUEEN.idx()] = squares[BISHOP.idx()] | squares[ROOK.idx()];
+        squares
+    }
 }
 
 /// The rules of Atomic, which the `Variant` implementation of `Atomic` calls.

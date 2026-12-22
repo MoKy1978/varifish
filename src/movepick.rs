@@ -739,6 +739,11 @@ impl<'a> MovePicker<'a> {
         };
 
         let pawn_entry = shared.pawn_entry(pos);
+        let blast_check_squares = if T == QUIETS && V::ATOMIC {
+            pos.atomic_blast_check_squares()
+        } else {
+            [Bitboard::EMPTY; PIECE_TYPE_NB]
+        };
         let main_history = &h.main_history[us.idx()];
         let ch = self.continuation_history;
         let low_ply_history = if T == QUIETS && self.ply < LOW_PLY_HISTORY_SIZE as i32 {
@@ -800,8 +805,11 @@ impl<'a> MovePicker<'a> {
                     value += scale_low_ply_history(lph[m.raw() as usize].get(), lph_mul);
                 }
 
-                // bonus for checks
-                if !V::ANTICHESS && pos.check_squares(pt).has(to) && pos.see_ge(m, -75) {
+                // bonus for direct checks and direct blast-mate threats
+                if !V::ANTICHESS
+                    && (pos.check_squares(pt) | blast_check_squares[pt.idx()]).has(to)
+                    && pos.see_ge(m, -75)
+                {
                     value += 16384;
                 }
 
