@@ -11,6 +11,23 @@ use std::mem::MaybeUninit;
 use std::sync::OnceLock;
 use std::time::Instant;
 
+/// Create a fresh directory for synthetic networks or tables. WASI has
+/// no temporary directory or process ID. Use the runner's preopened '.'.
+#[cfg(test)]
+pub(crate) fn test_directory(name: &str) -> std::path::PathBuf {
+    #[cfg(target_os = "wasi")]
+    let root = std::path::PathBuf::from(".");
+    #[cfg(not(target_os = "wasi"))]
+    let root = std::env::temp_dir();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = root.join(format!("varifish-{name}-{stamp}"));
+    std::fs::create_dir(&dir).unwrap();
+    dir
+}
+
 /// xorshift64star, after Sebastiano Vigna's public-domain code (2014): 64-bit
 /// outputs, a single 64-bit state and a period of 2^64 - 1, with no warm-up
 /// needed. It runs in constant evaluation, where all of varifish's tables are

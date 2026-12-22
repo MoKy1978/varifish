@@ -398,13 +398,8 @@ impl<const VARIANT_HASH: u32> Network<VARIANT_HASH> {
         const QUEEN_SIDE: Bitboard =
             Bitboard(FILE_A_BB.0 | FILE_B_BB.0 | FILE_C_BB.0 | FILE_D_BB.0);
         let pawns = pos.pieces_pt(PAWN);
-        let layout = if !pawns.any() {
-            2
-        } else if (pawns & QUEEN_SIDE).any() && (pawns & !QUEEN_SIDE).any() {
-            0
-        } else {
-            1
-        };
+        let layout = usize::from((pawns & QUEEN_SIDE).is_empty())
+            + usize::from((pawns & !QUEEN_SIDE).is_empty());
 
         // Officers are the pieces other than pawns and kings
         let non_pk = !pos.pieces_pt2(PAWN, KING);

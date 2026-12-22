@@ -425,7 +425,12 @@ mod platform {
 mod platform {
     /// 16 lanes, a vector to compilers.
     pub type VecT = [i16; 16];
-    pub const NUM_REGISTERS_SIMD: usize = 64;
+    // Tile 32 accumulator lanes on 64-bit targets and 16 on 32-bit.
+    pub const NUM_REGISTERS_SIMD: usize = if cfg!(target_pointer_width = "64") {
+        2
+    } else {
+        1
+    };
 
     #[inline(always)]
     pub unsafe fn vec_load(a: *const i16) -> VecT {

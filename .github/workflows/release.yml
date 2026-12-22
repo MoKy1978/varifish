@@ -88,11 +88,11 @@ jobs:
             if [ -n "$build" ] && ! VARIFISH_ARCH=$build ./"$exe" quit > /dev/null 2>&1; then
               echo "$build: not on this processor"; continue
             fi
-            bench "$build" chess 2447458
-            bench "$build" atomic 606497
-            bench "$build" 3check 291058
-            bench "$build" crazyhouse 546416
-            bench "$build" antichess 705080
+            bench "$build" chess 2253975
+            bench "$build" atomic 1016264
+            bench "$build" 3check 378777
+            bench "$build" crazyhouse 448909
+            bench "$build" antichess 563214
           done
       - name: The archive, including the network downloader
         run: |

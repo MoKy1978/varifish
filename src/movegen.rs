@@ -25,11 +25,8 @@ pub const EVASIONS: GenType = 2;
 /// All legal moves
 pub const ALL: GenType = 3;
 
-/// The capacity of a list of moves. Each side has at most 16 pieces, which
-/// `Position::set` checks and legal moves keep: at most 15 besides the king,
-/// with at most 27 moves each (a queen; a promoting pawn has 12), and the king
-/// with 8 moves and 2 castlings. So a position has at most
-/// 15 * 27 + 10 = 415 legal moves.
+/// Space for all legal moves, including drops. Crazyhouse can reach 462
+/// moves in a single position (shakmaty's `zh-max-legals`).
 pub const MOVE_LIST_SIZE: usize = 512;
 
 pub type Moves = ValueList<Move, MOVE_LIST_SIZE>;

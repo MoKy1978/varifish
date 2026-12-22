@@ -85,13 +85,13 @@ impl TTEntry {
     /// Extracts the data from the entry, converting its internal bitfields
     /// to external types.
     #[inline(always)]
-    fn read(&self) -> TTData {
+    fn read(&self, stored_depth: u8) -> TTData {
         let gen_bound8 = self.gen_bound8.load(Relaxed);
         TTData {
             mv: Move(self.move16.load(Relaxed)),
             value: Value::from(self.value16.load(Relaxed)),
             eval: Value::from(self.eval16.load(Relaxed)),
-            depth: DEPTH_NONE + Depth::from(self.depth8.load(Relaxed)),
+            depth: DEPTH_NONE + Depth::from(stored_depth),
             bound: (gen_bound8 & BOUND_MASK) >> BOUND_SHIFT,
             is_pv: gen_bound8 & PV_MASK != 0,
         }
@@ -227,6 +227,10 @@ pub struct TranspositionTable {
 }
 
 impl TranspositionTable {
+    pub(crate) fn size_mb(&self) -> usize {
+        self.table.len() * size_of::<Cluster>() / (1024 * 1024)
+    }
+
     /// Sets the size of the table in megabytes and clears it with `threads`
     /// threads. The table consists of clusters and each cluster consists of
     /// CLUSTER_SIZE number of TTEntry.
@@ -363,8 +367,9 @@ impl TranspositionTable {
             // After `read()` completes that copy is final, but may be
             // self-inconsistent.
             let writer = TTWriter { cluster, index: i };
-            return if entry.is_occupied() {
-                (true, entry.read(), writer)
+            let depth = entry.depth8.load(Relaxed);
+            return if depth != 0 {
+                (true, entry.read(depth), writer)
             } else {
                 (false, TTData::MISS, writer)
             };

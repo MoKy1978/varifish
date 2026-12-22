@@ -74,8 +74,12 @@ impl UciEngine {
     /// Network files are looked for in the working directory and in
     /// `binary_directory`.
     pub fn new(out: Output, err: Output, binary_directory: PathBuf) -> UciEngine {
+        UciEngine::with_engine(out, err, Engine::new(binary_directory))
+    }
+
+    fn with_engine(out: Output, err: Output, engine: Engine) -> UciEngine {
         let mut uci = UciEngine {
-            engine: Engine::new(binary_directory),
+            engine,
             out,
             err,
             current_cmd: String::new(),
@@ -653,7 +657,7 @@ mod tests {
     use crate::memory::LargePageBox;
     use crate::nnue::architecture::RAW_LAYER_STACKS;
     use crate::nnue::atomic::AtomicNetwork;
-    use crate::nnue::eval_file::{EvalFile, Networks};
+    use crate::nnue::eval_file::{EmbeddedNetwork, EvalFile, Networks};
     use crate::nnue::network::Network as ChessNetwork;
     use crate::variant::{Atomic, Chess};
 
@@ -1027,6 +1031,80 @@ mod tests {
     }
 
     #[test]
+    fn multipv_is_limited_to_legal_moves_and_leads_with_bestmove() {
+        let out = search(&[
+            "setoption name MultiPV value 30",
+            "position startpos",
+            "go depth 1",
+        ]);
+        let lines = output_lines(&out);
+        assert_eq!(lines.len(), 21, "{out}");
+        let mut moves = std::collections::BTreeSet::new();
+        for (i, line) in lines[..20].iter().enumerate() {
+            assert!(line.contains(&format!(" multipv {} ", i + 1)), "{line}");
+            let first = line
+                .split_once(" pv ")
+                .unwrap()
+                .1
+                .split_whitespace()
+                .next()
+                .unwrap();
+            assert!(moves.insert(first), "{line}");
+        }
+        let first = lines[0]
+            .split_once(" pv ")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next();
+        assert_eq!(lines[20].split_whitespace().nth(1), first, "{out}");
+    }
+
+    #[test]
+    fn idle_stop_and_stopping_a_ponder_search_keep_uci_responsive() {
+        let (mut engine, out, _) = engine_with_network();
+        for cmd in [
+            "stop",
+            "isready",
+            "position startpos",
+            "go ponder depth 1",
+            "stop",
+        ] {
+            assert!(engine.execute(cmd).unwrap());
+        }
+        engine.engine.wait_for_search_finished();
+        assert!(engine.execute("isready").unwrap());
+        let out = text(&out);
+        assert_eq!(out.lines().filter(|s| *s == "readyok").count(), 2, "{out}");
+        assert_eq!(
+            out.lines().filter(|s| s.starts_with("bestmove ")).count(),
+            1,
+            "{out}"
+        );
+        assert!(!out.contains("bestmove (none)"), "{out}");
+    }
+
+    #[test]
+    fn a_new_game_and_repeated_options_clear_a_used_hash() {
+        let (mut engine, _, _) = engine_with_network();
+        assert!(engine.execute("setoption name Hash value 1").unwrap());
+        assert!(engine.execute("position startpos").unwrap());
+        for reset in [
+            "ucinewgame",
+            "setoption name Hash value 1",
+            "setoption name Threads value 1",
+            "setoption name Clear Hash",
+        ] {
+            assert!(engine.execute(reset).unwrap());
+            assert!(engine.execute("go nodes 5000").unwrap());
+            engine.engine.wait_for_search_finished();
+            assert!(engine.engine.get_hashfull(0) > 0);
+            assert!(engine.execute(reset).unwrap());
+            assert_eq!(engine.engine.get_hashfull(0), 0, "{reset}");
+        }
+    }
+
+    #[test]
     fn helper_threads_search_too() {
         let out = search(&["setoption name Threads value 3", "go depth 5"]);
         assert!(out.starts_with("info string Using 3 threads\n"), "{out}");
@@ -1158,7 +1236,7 @@ mod tests {
     const ATOMIC_NETWORK_INFO: &str = concat!(
         "info string NNUE evaluation using Atomic \
          FullThreats+PP_3Wide+K32H3 SFNNv20 \
-         atomic-dc08d904010e.nnue (128MiB, (131952, 1024, 32, 32, 1))\n",
+         atomic-a3e16ec61fc6.nnue (128MiB, (131952, 1024, 32, 32, 1))\n",
         replica!()
     );
 
@@ -1190,12 +1268,12 @@ mod tests {
                 "{}\
                  info string ERROR: Network evaluation parameters compatible with the engine \
                  must be available.\n\
-                 info string ERROR: The network file atomic-dc08d904010e.nnue was not loaded \
+                 info string ERROR: The network file atomic-a3e16ec61fc6.nnue was not loaded \
                  successfully.\n\
                  info string ERROR: The UCI option EvalFile might need to specify the full \
                  path, including the directory name, to the network file.\n\
                  info string ERROR: The default net can be downloaded from: \
-                 https://github.com/aiorla/varifish/releases/download/networks/atomic-dc08d904010e.nnue\n\
+                 https://github.com/aiorla/varifish/releases/download/networks/atomic-a3e16ec61fc6.nnue\n\
                  info string ERROR: The engine will be terminated now.\n",
                 go_info(1)
             )
@@ -1355,6 +1433,52 @@ mod tests {
             "{err}"
         );
         assert_eq!(text(&out).matches("bestmove").count(), 19);
+    }
+
+    #[test]
+    fn an_embedded_network_chooses_the_variant() {
+        let bytes = AtomicNetwork::zeroed_with_stacks(1).write(b"");
+        let embedded = EmbeddedNetwork {
+            name: "embedded.nnue",
+            bytes: bytes.leak(),
+        };
+        let (out, err) = (Buffer::default(), Buffer::default());
+        let engine = Engine::with_embedded(PathBuf::from("no such directory"), Some(embedded));
+        let mut uci = UciEngine::with_engine(out.clone(), err.clone(), engine);
+
+        // It stays chosen after another file, and is loaded again by name.
+        for cmd in [
+            "uci",
+            "bench 16 1 1",
+            "setoption name EvalFile value no-such.nnue",
+            "setoption name EvalFile value embedded.nnue",
+            "go depth 1",
+        ] {
+            assert!(matches!(uci.execute(cmd), Ok(true)), "{cmd}");
+            uci.engine.wait_for_search_finished();
+        }
+        // The other variants still need their own files.
+        assert!(matches!(
+            uci.execute("setoption name UCI_Variant value chess"),
+            Ok(true)
+        ));
+        assert!(uci.execute("go depth 1").is_err());
+
+        let (out, err) = (text(&out), text(&err));
+        assert!(
+            out.contains("option name UCI_Variant type combo default atomic var chess var atomic"),
+            "{out}"
+        );
+        assert!(
+            out.contains("option name EvalFile type string default embedded.nnue\n"),
+            "{out}"
+        );
+        assert!(err.contains("\nPosition: 19/19 ("), "{err}");
+        assert_eq!(out.matches(" SFNNv20 embedded.nnue (").count(), 20, "{out}");
+        assert!(
+            out.contains("The network file chess-f12a5c2e781c.nnue was not loaded"),
+            "{out}"
+        );
     }
 
     #[test]

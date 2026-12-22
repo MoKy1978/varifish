@@ -15,7 +15,24 @@ use std::path::{Path, PathBuf};
 use super::antichess::AntichessNetwork;
 use crate::memory::LargePageBox;
 use crate::shm::SystemWideShared;
-use crate::variant::{self, Variant};
+use crate::variant::{self, Variant, VariantKind};
+
+/// A network file in the binary, and its name.
+#[derive(Clone, Copy)]
+pub struct EmbeddedNetwork {
+    pub name: &'static str,
+    pub bytes: &'static [u8],
+}
+
+/// The network that `make EVALFILE=FILE` embeds. The engine starts in its
+/// variant, with its name as EvalFile's default.
+#[cfg(embedded_network)]
+pub static EMBEDDED: Option<EmbeddedNetwork> = Some(EmbeddedNetwork {
+    name: env!("VARIFISH_EVALFILE_NAME"),
+    bytes: include_bytes!(env!("VARIFISH_EVALFILE")),
+});
+#[cfg(not(embedded_network))]
+pub static EMBEDDED: Option<EmbeddedNetwork> = None;
 
 /// A network as its file holds it.
 pub trait NetworkFile: Send + Sync + Sized + 'static {
@@ -246,7 +263,15 @@ macro_rules! define_networks {
             }
 
             fn is_any_current(&self, path: &Path) -> bool {
-                $(self.$field.is_current(path))||+
+                self.variant_of(path).is_some()
+            }
+
+            /// The first variant whose network was loaded by the name `path`.
+            pub fn variant_of(&self, path: &Path) -> Option<VariantKind> {
+                $(if self.$field.is_current(path) {
+                    return Some(VariantKind::$kind);
+                })+
+                None
             }
         }
     };
@@ -378,11 +403,8 @@ mod tests {
     use crate::nnue::network::Network as ChessNetwork;
 
     #[test]
-    #[cfg_attr(target_os = "wasi", ignore = "WASI has no temporary directory")]
     fn files_load_into_the_variant_of_their_network() {
-        let directory =
-            std::env::temp_dir().join(format!("varifish-networks-{}", std::process::id()));
-        fs::create_dir_all(&directory).unwrap();
+        let directory = crate::misc::test_directory("networks");
         let chess_file = directory.join("chess.nnue");
         let atomic_file = directory.join("atomic.nnue");
         fs::write(

@@ -154,6 +154,8 @@ pub enum ProbeState {
 pub struct TbConfig {
     pub cardinality: i32,
     pub root_in_tb: bool,
+    /// A zero probing limit can also mean a WDL draw or loss.
+    pub dtz_ranked: bool,
     pub use_rule50: bool,
     pub probe_depth: Depth,
 }
@@ -2071,7 +2073,7 @@ impl<V: Variant> Tables<V> {
         for m in root_moves.iter_mut() {
             pos.make_move(m.pv[0], &mut scratch);
 
-            let mut wdl = if pos.is_draw(1) {
+            let mut wdl = if (rule50 && pos.is_draw(1)) || pos.is_repetition(1) {
                 WDL_DRAW
             } else {
                 -self.probe_wdl(pos, &mut result)
@@ -2141,6 +2143,7 @@ impl<V: Variant> Tables<V> {
         }
 
         if config.root_in_tb {
+            config.dtz_ranked = dtz_available;
             // Sort moves according to TB rank
             root_moves.sort_by_key(|m| std::cmp::Reverse(m.tb_rank));
 
@@ -3327,10 +3330,7 @@ mod tests {
 
     #[test]
     fn antichess_opens_sixteen_byte_single_value_tables_and_probes_kvk() {
-        let dir =
-            std::env::temp_dir().join(format!("varifish-anti-tb-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::misc::test_directory("anti-tb-test");
 
         // Synthetic 16-byte single-value KvK.stbw (symmetric, pawnless, WDL=Win -> byte 4)
         // and KvK.stbz (SINGLE_VALUE | WIN_PLIES -> offset 1 -> map_score +1 = 2 plies).
@@ -3470,10 +3470,7 @@ mod tests {
 
     #[test]
     fn antichess_dtz_handles_stalemates_pawn_pushes_and_single_value_tables() {
-        let dir =
-            std::env::temp_dir().join(format!("varifish-anti-dtz-fix-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = crate::misc::test_directory("anti-dtz-fix");
 
         // 1a. SINGLE_VALUE RBPPvP (1-ply stalemate loss -> -1, not -3)
         let rbpp = [0x09, 0x01, 0x01, 0x03, 0x04]; // bP, wP, wP, wB, wR

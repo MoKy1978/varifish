@@ -172,7 +172,11 @@ impl TimeManagement {
 
             // Extra time according to timeLeft
             if *original_time_adjust < 0.0 {
-                *original_time_adjust = mul_add(0.3272, (time_left as f64).log10(), -0.4141);
+                *original_time_adjust = mul_add(
+                    0.3272,
+                    (time_left as f64 / scale_factor as f64).log10(),
+                    -0.4141,
+                );
             }
 
             // Calculate time constants based on current time left.
@@ -228,6 +232,38 @@ impl TimeManagement {
 
         if options.ponder {
             self.optimum_time += self.optimum_time / 4;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nodes_time_preserves_the_clock_budget() {
+        fn budget(rate: i32) -> (f64, TimePoint) {
+            let mut tm = TimeManagement::default();
+            let mut limits = LimitsType {
+                time: [100_000; 2],
+                inc: [1_000; 2],
+                ..Default::default()
+            };
+            let options = SearchOptions {
+                move_overhead: 10,
+                nodestime: rate,
+                ..Default::default()
+            };
+            let mut adjust = -1.0;
+            tm.init(&mut limits, WHITE, 20, &options, &mut adjust);
+            (adjust, tm.optimum())
+        }
+
+        let (clock_adjust, ms) = budget(0);
+        for rate in [1, 60, 10_000] {
+            let (adjust, nodes) = budget(rate);
+            assert_eq!(adjust, clock_adjust);
+            assert_eq!(nodes / TimePoint::from(rate), ms);
         }
     }
 }

@@ -1,10 +1,12 @@
 //! Names the SIMD instructions the build targets with cfgs, after the defines
 //! Stockfish's Makefile passes for each ARCH and, for WebAssembly, the ones
-//! its compiler adds. The build embeds no network: every variant's, chess's
-//! included, is read from a file at run time.
+//! its compiler adds. The build embeds no network, unless `make EVALFILE=FILE`
+//! names one: every variant's, chess's included, is read from a file at run
+//! time.
 
 use std::env;
 use std::fs;
+use std::path;
 
 fn main() {
     let features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
@@ -94,7 +96,26 @@ fn main() {
         }
     }
 
+    embed_network();
     println!("cargo::rerun-if-changed=build.rs");
+}
+
+/// Names the network file to embed, which the Makefile gives as its EVALFILE,
+/// for `nnue::eval_file::EMBEDDED`. A relative path starts at this directory.
+fn embed_network() {
+    println!("cargo::rustc-check-cfg=cfg(embedded_network)");
+    println!("cargo::rerun-if-env-changed=VARIFISH_EVALFILE");
+    let file = env::var("VARIFISH_EVALFILE").unwrap_or_default();
+    if file.is_empty() {
+        return;
+    }
+    let path = path::absolute(&file).expect("EVALFILE is a path");
+    assert!(path.is_file(), "EVALFILE is not a file: {file}");
+    let name = path.file_name().expect("a file has a name");
+    println!("cargo::rerun-if-changed={}", path.display());
+    println!("cargo::rustc-env=VARIFISH_EVALFILE={}", path.display());
+    println!("cargo::rustc-env=VARIFISH_EVALFILE_NAME={}", name.display());
+    println!("cargo::rustc-cfg=embedded_network");
 }
 
 /// Whether this machine is an AMD Excavator, Zen 1 or Zen 2 (families 21

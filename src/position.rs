@@ -25,6 +25,8 @@ use crate::variant::{Chess, Variant};
 mod antichess;
 mod atomic;
 mod crazyhouse;
+#[cfg(use_avx512icl)]
+mod rays;
 mod threecheck;
 
 pub use atomic::AtomicState;
@@ -1082,10 +1084,10 @@ impl<V: Variant> Position<V> {
     fn compute_threats(&self) {
         let us = self.side_to_move;
         let them = !us;
-        let occ = if V::ANTICHESS || (V::ATOMIC && !self.has_king(us)) {
+        let occ = if V::ANTICHESS {
             self.pieces()
         } else {
-            self.pieces() ^ self.king_square(us)
+            self.pieces() ^ self.pieces_cpt(us, KING)
         };
 
         // Spelled out rather than looped over, which compilers may leave
@@ -1095,7 +1097,12 @@ impl<V: Variant> Position<V> {
         let bishops = self.xattacks_by(BISHOP, them, occ);
         let rooks = self.xattacks_by(ROOK, them, occ);
         let queens = self.xattacks_by(QUEEN, them, occ);
-        let king = self.xattacks_by(KING, them, occ);
+        // Antichess can have several kings. In Atomic a king can be absent.
+        let king = if V::ANTICHESS || V::ATOMIC {
+            self.xattacks_by(KING, them, occ)
+        } else {
+            attacks_bb(KING, self.king_square(them), occ)
+        };
         let threats = &self.st().threats;
         threats[PAWN.idx()].set(pawns);
         threats[KNIGHT.idx()].set(knights);
@@ -2227,7 +2234,7 @@ impl<V: Variant> Position<V> {
         self.piece_count[piece_count_index(pc.color(), ALL_PIECES)] += 1;
 
         if let Some(dts) = dts {
-            self.update_piece_threats::<true, _>(pc, true, s, dts, Bitboard::ALL);
+            self.record_piece(pc, true, s, dts);
         }
     }
 
@@ -2236,7 +2243,7 @@ impl<V: Variant> Position<V> {
         let pc = self.board[s.idx()];
 
         if let Some(dts) = dts {
-            self.update_piece_threats::<true, _>(pc, false, s, dts, Bitboard::ALL);
+            self.record_piece(pc, false, s, dts);
         }
 
         self.by_type_bb[ALL_PIECES.idx()] ^= s;
@@ -2248,10 +2255,37 @@ impl<V: Variant> Position<V> {
     }
 
     #[inline(always)]
-    fn move_piece(&mut self, from: Square, to: Square, mut dts: Option<&mut DirtyThreats>) {
+    fn record_piece<const N: usize>(
+        &self,
+        pc: Piece,
+        put: bool,
+        s: Square,
+        dts: &mut ValueList<DirtyThreat, N>,
+    ) {
+        #[cfg(use_avx512icl)]
+        rays::put_or_remove(&self.board, pc, s, put, dts);
+        #[cfg(not(use_avx512icl))]
+        self.update_piece_threats::<true, _>(pc, put, s, dts, Bitboard::ALL);
+    }
+
+    #[inline(always)]
+    fn move_piece(&mut self, from: Square, to: Square, dts: Option<&mut DirtyThreats>) {
+        self.move_on_board(from, to, dts);
+    }
+
+    /// Also used for Atomic quiet moves, whose threat buffer is larger.
+    #[inline(always)]
+    fn move_on_board<const N: usize>(
+        &mut self,
+        from: Square,
+        to: Square,
+        dts: Option<&mut ValueList<DirtyThreat, N>>,
+    ) {
         let pc = self.board[from.idx()];
         let from_to = from | to;
-
+        #[cfg(not(use_avx512icl))]
+        let mut dts = dts;
+        #[cfg(not(use_avx512icl))]
         if let Some(dts) = dts.as_deref_mut() {
             self.update_piece_threats::<true, _>(pc, false, from, dts, from_to);
         }
@@ -2259,28 +2293,57 @@ impl<V: Variant> Position<V> {
         self.by_type_bb[ALL_PIECES.idx()] ^= from_to;
         self.by_type_bb[pc.type_of().idx()] ^= from_to;
         self.by_color_bb[pc.color().idx()] ^= from_to;
+        #[cfg(use_avx512icl)]
+        if let Some(dts) = dts {
+            rays::move_piece(&mut self.board, pc, from, to, dts);
+            return;
+        }
         self.board[from.idx()] = NO_PIECE;
         self.board[to.idx()] = pc;
 
+        #[cfg(not(use_avx512icl))]
         if let Some(dts) = dts {
             self.update_piece_threats::<true, _>(pc, true, to, dts, from_to);
         }
     }
 
     #[inline(always)]
-    fn swap_piece(&mut self, s: Square, pc: Piece, mut dts: Option<&mut DirtyThreats>) {
-        let old = self.board[s.idx()];
-
-        self.remove_piece(s, None);
-
-        if let Some(dts) = dts.as_deref_mut() {
-            self.update_piece_threats::<false, _>(old, false, s, dts, Bitboard::ALL);
+    fn capture_piece(&mut self, from: Square, to: Square, to_pc: Piece, dts: &mut DirtyThreats) {
+        #[cfg(use_avx512icl)]
+        if self.piece_on(from) == to_pc {
+            let pc = to_pc;
+            let captured = self.piece_on(to);
+            // A capture empties only the source. The moving piece's counts
+            // stay unchanged, even when it takes a piece of the same type.
+            self.by_type_bb[ALL_PIECES.idx()] ^= from;
+            self.by_type_bb[pc.type_of().idx()] ^= from | to;
+            self.by_type_bb[captured.type_of().idx()] ^= to;
+            self.by_color_bb[pc.color().idx()] ^= from | to;
+            self.by_color_bb[captured.color().idx()] ^= to;
+            self.piece_count[captured.idx()] -= 1;
+            self.piece_count[piece_count_index(captured.color(), ALL_PIECES)] -= 1;
+            rays::capture(&mut self.board, pc, captured, from, to, dts);
+            return;
         }
 
-        self.put_piece(pc, s, None);
+        self.remove_piece(from, Some(dts));
+        self.swap_piece(to, to_pc, Some(dts));
+    }
 
+    #[inline(always)]
+    fn swap_piece(&mut self, s: Square, pc: Piece, dts: Option<&mut DirtyThreats>) {
+        let old = self.board[s.idx()];
+        self.remove_piece(s, None);
+        self.put_piece(pc, s, None);
         if let Some(dts) = dts {
-            self.update_piece_threats::<false, _>(pc, true, s, dts, Bitboard::ALL);
+            #[cfg(use_avx512icl)]
+            rays::replace(&self.board, old, pc, s, dts);
+            #[cfg(not(use_avx512icl))]
+            {
+                // Attacks to and from s do not depend on its occupant.
+                self.update_piece_threats::<false, _>(old, false, s, dts, Bitboard::ALL);
+                self.update_piece_threats::<false, _>(pc, true, s, dts, Bitboard::ALL);
+            }
         }
     }
 
@@ -2289,8 +2352,9 @@ impl<V: Variant> Position<V> {
     /// those of sliders whose line through `s` it opens or closes, except
     /// along a line that holds both squares of `no_rays_containing`. Out of
     /// line, as Stockfish's is, since each move calls it several times.
+    #[cfg(not(use_avx512icl))]
     #[inline(never)]
-    pub(crate) fn update_piece_threats<const COMPUTE_RAY: bool, const N: usize>(
+    fn update_piece_threats<const COMPUTE_RAY: bool, const N: usize>(
         &self,
         pc: Piece,
         put_piece: bool,
@@ -2372,94 +2436,54 @@ impl<V: Variant> Position<V> {
                 | (pawn_attacks(BLACK, s) & self.pieces_cpt(WHITE, PAWN));
         }
 
-        // With Ice Lake's AVX-512, as in Stockfish's avx512icl builds, the
-        // threats of `pc` in one vector store, and those on it, the sliders'
-        // among them, in another.
-        #[cfg(use_avx512icl)]
-        {
-            self.write_threats::<true, N>(pc, put_piece, s, threatened, dts);
+        let mut threatened = threatened;
+        while threatened.any() {
+            let threatened_sq = threatened.pop_lsb();
+            let threatened_pc = self.piece_on(threatened_sq);
+            debug_assert!(threatened_sq != s);
+            debug_assert!(threatened_pc != NO_PIECE);
 
-            let direct_sliders = if pt == QUEEN {
+            dts.push(DirtyThreat::new(
+                pc,
+                threatened_pc,
+                s,
+                threatened_sq,
+                put_piece,
+            ));
+        }
+
+        if COMPUTE_RAY {
+            self.process_sliders(
+                pc,
+                put_piece,
+                s,
+                sliders,
+                slider_attacks,
+                occupied_no_k,
+                no_rays_containing,
+                true,
+                dts,
+            );
+        } else {
+            incoming_threats |= if pt == QUEEN {
                 sliders & self.pieces_pt(QUEEN)
             } else {
                 sliders
             };
-            self.write_threats::<false, N>(
-                pc,
-                put_piece,
-                s,
-                direct_sliders | incoming_threats,
-                dts,
-            );
-
-            if COMPUTE_RAY {
-                self.process_sliders(
-                    pc,
-                    put_piece,
-                    s,
-                    sliders,
-                    slider_attacks,
-                    occupied_no_k,
-                    no_rays_containing,
-                    false,
-                    dts,
-                );
-            }
         }
 
-        #[cfg(not(use_avx512icl))]
-        {
-            let mut threatened = threatened;
-            while threatened.any() {
-                let threatened_sq = threatened.pop_lsb();
-                let threatened_pc = self.piece_on(threatened_sq);
-                debug_assert!(threatened_sq != s);
-                debug_assert!(threatened_pc != NO_PIECE);
+        while incoming_threats.any() {
+            let src_sq = incoming_threats.pop_lsb();
+            let src_pc = self.piece_on(src_sq);
+            debug_assert!(src_sq != s);
+            debug_assert!(src_pc != NO_PIECE);
 
-                dts.push(DirtyThreat::new(
-                    pc,
-                    threatened_pc,
-                    s,
-                    threatened_sq,
-                    put_piece,
-                ));
-            }
-
-            if COMPUTE_RAY {
-                self.process_sliders(
-                    pc,
-                    put_piece,
-                    s,
-                    sliders,
-                    slider_attacks,
-                    occupied_no_k,
-                    no_rays_containing,
-                    true,
-                    dts,
-                );
-            } else {
-                incoming_threats |= if pt == QUEEN {
-                    sliders & self.pieces_pt(QUEEN)
-                } else {
-                    sliders
-                };
-            }
-
-            while incoming_threats.any() {
-                let src_sq = incoming_threats.pop_lsb();
-                let src_pc = self.piece_on(src_sq);
-                debug_assert!(src_sq != s);
-                debug_assert!(src_pc != NO_PIECE);
-
-                dts.push(DirtyThreat::new(src_pc, pc, src_sq, s, put_piece));
-            }
+            dts.push(DirtyThreat::new(src_pc, pc, src_sq, s, put_piece));
         }
     }
 
-    /// Records in one vector store the threats between `pc`, put on `s` or
-    /// removed from it, and the pieces on the squares of `mask`: those that
-    /// `pc` makes on them if OUTGOING, else those they make on `pc`.
-    /// Stockfish's `write_multiple_dirties`.
+    /// A blast can remove several pieces together. Record its threats
+    /// directly from the pre-blast board and the surviving squares.
     #[cfg(use_avx512icl)]
     #[inline(always)]
     fn write_threats<const OUTGOING: bool, const N: usize>(
@@ -2509,6 +2533,7 @@ impl<V: Variant> Position<V> {
         }
     }
 
+    #[cfg(not(use_avx512icl))]
     /// The sliders' part of `update_piece_threats`: the threat each slider
     /// aiming at `s` makes on `pc` (with `add_direct_attacks`) and the one it
     /// makes on the next piece beyond `s`, which `pc` hides or reveals.
@@ -2908,8 +2933,7 @@ impl<V: Variant> Position<V> {
             };
 
             if captured.is_some() && m.type_of() != EN_PASSANT {
-                self.remove_piece(from, Some(dts));
-                self.swap_piece(to, to_pc, Some(dts));
+                self.capture_piece(from, to, to_pc, dts);
             } else if pc == to_pc {
                 self.move_piece(from, to, Some(dts));
             } else {

@@ -1305,6 +1305,11 @@ unsafe fn apply_threat_features<const SIGN: i32>(
     unsafe { apply_features::<SIGN>(acc, list.as_slice(), weights.add(j)) };
 }
 
+#[cfg(use_paired_widening_add)]
+type WeightPair = (*const i8, *const i8);
+#[cfg(use_paired_widening_add)]
+type IndexPairs<'a> = &'a [[u16; 2]];
+
 /// Resolves one sign's piece-square and threat rows once before the tile loop:
 /// an optional first pair (two piece-square rows, or one piece-square row with
 /// the first threat row), the remaining threat rows in pairs, and any leftover
@@ -1315,11 +1320,7 @@ unsafe fn plan_paired_side<const N: usize>(
     psq: [*const i8; N],
     thr: &[u16],
     thr_base: *const i8,
-) -> (
-    Option<(*const i8, *const i8)>,
-    &[[u16; 2]],
-    Option<*const i8>,
-) {
+) -> (Option<WeightPair>, &[[u16; 2]], Option<*const i8>) {
     const { assert!(N <= 2) };
     // SAFETY: every threat index is below THREAT_AND_PP_DIMENSIONS.
     let thr_row = |index: u16| unsafe { thr_base.add(usize::from(index) * DIMENSIONS) };
@@ -1448,9 +1449,9 @@ unsafe fn plan_paired_slice<'a>(
     thr: &'a [u16],
     thr_base: *const i8,
 ) -> (
-    &'a [[u16; 2]],
-    Option<(*const i8, *const i8)>,
-    &'a [[u16; 2]],
+    IndexPairs<'a>,
+    Option<WeightPair>,
+    IndexPairs<'a>,
     Option<*const i8>,
 ) {
     let (psq_pairs, psq_rest) = psq.as_chunks::<2>();

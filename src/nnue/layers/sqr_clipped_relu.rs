@@ -105,11 +105,13 @@ impl<const IN: usize, const W: i32> SqrClippedReLU<IN, W> {
                         mm256_packs_epi16(sqr0, sqr1),
                     );
 
-                    let clip0 = _mm256_srl_epi16(_mm256_max_epi16(words0, zero), clip_shift);
-                    let clip1 = _mm256_srl_epi16(_mm256_max_epi16(words1, zero), clip_shift);
+                    // Keep the signs through the shift and pack so one max
+                    // clips both vectors.
+                    let clip0 = _mm256_sra_epi16(words0, clip_shift);
+                    let clip1 = _mm256_sra_epi16(words1, clip_shift);
                     _mm256_storeu_si256(
                         clipped.as_mut_ptr().add(32 * i).cast(),
-                        mm256_packs_epi16(clip0, clip1),
+                        _mm256_max_epi8(mm256_packs_epi16(clip0, clip1), zero),
                     );
                 }
             }
@@ -201,7 +203,10 @@ impl<const IN: usize, const W: i32> SqrClippedReLU<IN, W> {
             // Really should be /127 but we need to make it fast so we
             // right-shift by an extra 7 bits instead. Needs to be accounted
             // for in the trainer.
-            let square = i64::from(input[i]) * i64::from(input[i]);
+            // Larger magnitudes already saturate. Narrow as the SIMD
+            // paths do, so the product fits in i32.
+            let x = input[i].clamp(-32768, 32767);
+            let square = x * x;
             output[i] = (square >> (2 * W + 7)).min(127) as u8;
         }
     }

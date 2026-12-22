@@ -1,6 +1,6 @@
 [package]
 name = "varifish"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.98"
 publish = false
@@ -11,7 +11,7 @@ license = "GPL-3.0-or-later"
 # Atomic-Stockfish commit whose Atomic rules and tablebase probes it
 # reproduces.
 [package.metadata.upstream]
-stockfish = "84eda064146c63fa3b75464ad423d6bffce4d659"
+stockfish = "10aa82cd333ff871131e6f5f679ae766868ec93f"
 atomic-stockfish = "00f68d61ddf1e5730956f51fcbfed1d072e54131"
 
 [dependencies]
@@ -19,10 +19,16 @@ atomic-stockfish = "00f68d61ddf1e5730956f51fcbfed1d072e54131"
 [features]
 # Search constants as UCI options, for SPSA: see src/tune.rs.
 tune = []
+# A callback on the positions a search evaluates: see Worker::on_evaluate.
+observe = []
 
 # shakmaty is only an oracle for the tests; the engine has no dependencies.
 [dev-dependencies]
-shakmaty = { version = "0.30.1", features = ["variant"] }
+shakmaty = { version = "=0.30.3", features = ["variant"] }
+
+# Published 0.30.3 panics on Crazyhouse positions with over 450 legal moves.
+[patch.crates-io]
+shakmaty = { git = "https://github.com/niklasf/shakmaty", rev = "0eee17887bfc60085243d683cd41a71f87f1e18d" }
 
 [profile.release]
 codegen-units = 1
@@ -31,8 +37,10 @@ panic = "abort"
 
 # Tests run perft trees in the dev profile, with debug assertions: light
 # optimization keeps them at seconds, and the oracle runs at full speed.
+# Without LTO inside each crate, rebuilds are faster.
 [profile.dev]
 opt-level = 1
+lto = "off"
 
 [profile.dev.package."*"]
 opt-level = 3

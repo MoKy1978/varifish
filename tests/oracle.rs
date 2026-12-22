@@ -228,6 +228,17 @@ fn check_position(pos: &mut Position, sk: &Chess, chess960: bool) {
         pos.make_move(m, &mut dirties);
         let name = move_to_uci(m, chess960);
         assert_eq!(gives_check, pos.checkers().any(), "{fen} {name}");
+        if pos.captured_piece().is_some() {
+            for c in [WHITE, BLACK] {
+                for pt in [ALL_PIECES, PAWN, KNIGHT, BISHOP, ROOK, QUEEN, KING] {
+                    assert_eq!(
+                        pos.count(c, pt),
+                        pos.pieces_cpt(c, pt).popcount(),
+                        "{fen} {name} {c:?} {pt:?}"
+                    );
+                }
+            }
+        }
 
         let mut changes: BTreeMap<u32, i32> = BTreeMap::new();
         for dt in dirties.dirty_threats.iter() {
@@ -317,6 +328,32 @@ fn play_games(
         }
     }
     positions
+}
+
+#[test]
+fn captures_update_both_ends_of_the_move() {
+    // Bxc5 replaces a bishop with another bishop and opens the f2-c5
+    // diagonal. The rooks still cannot see each other through c5.
+    // Kxc2 removes the rook without adding king threats. The last
+    // position permits all four promotions with or without a capture.
+    for fen in [
+        "2r5/7k/8/2b5/3B4/8/2R2Q2/1K6 w - - 0 1",
+        "7k/8/8/8/8/8/2r5/1K6 w - - 0 1",
+        "2r4k/1P6/8/8/8/8/2R5/1K6 w - - 0 1",
+    ] {
+        let mut pos = Position::from_fen(fen, false).unwrap();
+        check_position(&mut pos, &shakmaty_position(fen, false), false);
+    }
+}
+
+#[test]
+fn discovered_threats_with_queens_on_opposite_rays() {
+    // Moving the knight on d4 uncovers two lines. The network counts
+    // both directions between the queens on the d-file, but only the
+    // attack from the queen to the rook on the fourth rank.
+    let fen = "3q3k/8/8/8/Q2N3r/8/8/1K1Q4 w - - 0 1";
+    let mut pos = Position::from_fen(fen, false).unwrap();
+    check_position(&mut pos, &shakmaty_position(fen, false), false);
 }
 
 #[test]

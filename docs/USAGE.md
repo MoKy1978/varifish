@@ -41,6 +41,19 @@ varifish uses Stockfish’s UCI commands. These are the main options.
 | `UCI_ShowWDL` | `false` | Reports win, draw and loss chances in search output (chess and Atomic). |
 | `EvalFile` | empty | Path to a network file. Leave empty to use the game’s default network beside the program. |
 | `SyzygyPath` | empty | Syzygy tablebases: `.rtbw`/`.rtbz` for chess (up to 7 pieces), `.atbw`/`.atbz` for Atomic and `.gtbw`/`.stbw`/`.gtbz`/`.stbz` for Antichess (up to 6 pieces, which [Lichess offers](https://tablebase.lichess.ovh/tables/)); none for Three-check or Crazyhouse. |
+| `Syzygy50MoveRule` | `true` | Apply the 50-move rule to tablebase scores. Repetitions can still draw with this option off. |
+| `nodestime` | 0 | A positive value sets the number of nodes per millisecond for clocks, increments and `movetime`. A `go nodes` limit is already in nodes. |
+
+Win/draw/loss (WDL) tables can verify the line found by the search.
+To extend the line beyond the search, varifish also needs distance-to-zeroing
+(DTZ) tables, which count plies to a capture or pawn move that resets the
+50-move clock, or to mate.
+
+When the root position is in the tables, varifish searches all winning
+moves together and all losing moves together. This lets it find a shorter
+mate or a longer defense even when a different move resets the clock
+sooner. If the search cannot establish a mate, the tablebase ranking
+decides which move to play. Draws stay grouped by rank.
 
 You can also pass a single command on the command line. For example,
 `./varifish bench` runs the benchmark with the chess network beside the program.
@@ -59,6 +72,17 @@ network into `nets/`. Use `make net` for all five or `make atomic-net`,
 `3check-net`, `crazyhouse-net` or `antichess-net` for one. Each target
 uses `data/fetch.sh` to check the files listed in `data/networks.txt`
 and replace any damaged ones.
+
+`EVALFILE` embeds a network and `EXE` sets where to put the binary:
+
+```sh
+make EXE=/path/to/varifish-atomic EVALFILE=nets/atomic-a3e16ec61fc6.nnue
+```
+
+This build starts in the network's variant, here Atomic, and needs no
+network file for it. `./varifish-atomic bench` runs the Atomic benchmark.
+You can still choose another variant with `UCI_Variant` and its network
+with `EvalFile`. OpenBench builds engines with this command.
 
 Run `make help` for other targets. Releases use `ARCH=x86-64-universal`
 or `ARCH=arm64-universal` to bundle builds for different CPUs. On Intel and
@@ -81,7 +105,7 @@ rustup target add wasm32-wasip1-threads
 make net
 web/build.sh \
     --network chess=nets/chess-f12a5c2e781c.nnue \
-    --network atomic=nets/atomic-dc08d904010e.nnue \
+    --network atomic=nets/atomic-a3e16ec61fc6.nnue \
     --network 3check=nets/3check-ae396b7e8123.nnue \
     --network crazyhouse=nets/crazyhouse-b39a7a9b9831.nnue \
     --network antichess=nets/antichess-f0223e0d8dbd.nnue

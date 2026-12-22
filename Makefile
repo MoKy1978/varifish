@@ -4,9 +4,16 @@
 #     make build ARCH=x86-64-bmi2
 #
 # The binary is copied to ./varifish, as Stockfish's is to ./stockfish. It
-# embeds no network: each variant's, chess's included, is read from a file,
-# which `make net` downloads into nets/ for all of them, or `make chess-net`,
-# `make atomic-net` and so on for one. TARGET cross-compiles for a Rust target, as in
+# embeds no network by default: each variant's, chess's included, is read
+# from a file, which `make net` downloads into nets/ for all of them, or
+# `make chess-net`, `make atomic-net` and so on for one. EVALFILE embeds a
+# network, and the engine then starts in that network's variant. EXE names
+# the binary's copy, by a full path or from this directory. So OpenBench's
+# workers build it with
+#
+#     make EXE=<path> EVALFILE=<network>
+#
+# TARGET cross-compiles for a Rust target, as in
 #
 #     make build ARCH=armv8 TARGET=aarch64-unknown-linux-gnu
 #
@@ -99,10 +106,12 @@ ifeq ($(EXE_SUFFIX),.exe)
 endif
 
 ifeq ($(TARGET),wasm32-wasip1-threads)
-	EXE = varifish.wasm
+	BIN = varifish.wasm
 else
-	EXE = varifish$(EXE_SUFFIX)
+	BIN = varifish$(EXE_SUFFIX)
 endif
+# Cargo and rustc build BIN, which is then copied to EXE.
+EXE = $(BIN)
 
 # Each ARCH builds in its own directory, so switching does not rebuild all.
 # The build names its Rust target, the machine's own without TARGET, so that
@@ -113,7 +122,8 @@ TARGET_DIR = target/$(ARCH)
 HOST_TARGET = $(shell $(CARGO) -vV | sed -n 's/^host: //p')
 BUILD_TARGET = $(or $(TARGET),$(HOST_TARGET))
 CARGO_FEATURES = $(if $(FEATURES),--features $(FEATURES))
-CARGO_BUILD = VARIFISH_PEXT="$(PEXT)" RUSTFLAGS="$(RUSTFLAGS_ARCH)" $(CARGO) build --release --locked --target-dir $(TARGET_DIR) --target $(BUILD_TARGET) $(CARGO_FEATURES)
+BUILD_ENV = VARIFISH_PEXT="$(PEXT)" VARIFISH_EVALFILE="$(EVALFILE)"
+CARGO_BUILD = $(BUILD_ENV) RUSTFLAGS="$(RUSTFLAGS_ARCH)" $(CARGO) build --release --locked --target-dir $(TARGET_DIR) --target $(BUILD_TARGET) $(CARGO_FEATURES)
 RELEASE_DIR = $(TARGET_DIR)/$(BUILD_TARGET)/release
 
 .PHONY: build bolt pgo net chess-net atomic-net 3check-net crazyhouse-net antichess-net clean help
@@ -121,8 +131,13 @@ RELEASE_DIR = $(TARGET_DIR)/$(BUILD_TARGET)/release
 ifndef UNIVERSAL_ARCHES
 build:
 	$(CARGO_BUILD)
-	cp $(RELEASE_DIR)/$(EXE) $(EXE)
+	cp $(RELEASE_DIR)/$(BIN) "$(EXE)"
 else
+# Each of its libraries would hold a copy of the network.
+ifneq ($(EVALFILE),)
+  $(error EVALFILE takes a single ARCH, not '$(ARCH)')
+endif
+
 # A universal build, as Stockfish's x86-64-universal and arm64-universal:
 # varifish's library built once for each of UNIVERSAL_ARCHES, with that
 # ARCH's flags, as `make build` builds it, and its own -C metadata, so that
@@ -137,12 +152,12 @@ UNIVERSAL_LINK = $(UNIVERSAL_FEATURES) $(UNIVERSAL_RUSTC) --edition=2024 --crate
 	--crate-type bin src/universal.rs -C opt-level=3 -C panic=abort -C lto=fat \
 	-C codegen-units=1 -C strip=debuginfo --target $(BUILD_TARGET) \
 	$(RUSTFLAGS_ARCH) $(UNIVERSAL_LINK_FLAGS) $(UNIVERSAL_EXTERNS) -o $(UNIVERSAL_OUT)
-UNIVERSAL_OUT = $(TARGET_DIR)/$(EXE)
+UNIVERSAL_OUT = $(TARGET_DIR)/$(BIN)
 
 .PHONY: $(addprefix universal-lib-,$(UNIVERSAL_ARCHES))
 build: $(addprefix universal-lib-,$(UNIVERSAL_ARCHES))
 	+$(UNIVERSAL_LINK)
-	cp $(TARGET_DIR)/$(EXE) $(EXE)
+	cp $(TARGET_DIR)/$(BIN) "$(EXE)"
 
 $(addprefix universal-lib-,$(UNIVERSAL_ARCHES)): universal-lib-%:
 	$(MAKE) --no-print-directory universal-lib ARCH=$* TARGET=$(BUILD_TARGET) \
@@ -203,12 +218,12 @@ endef
 ifndef UNIVERSAL_ARCHES
 bolt: TARGET_DIR = target/$(ARCH)-relocs
 bolt: RUSTFLAGS_ARCH += -C link-arg=-Wl,--emit-relocs
-bolt: BOLT_INPUT = $(RELEASE_DIR)/$(EXE)
+bolt: BOLT_INPUT = $(RELEASE_DIR)/$(BIN)
 bolt: net
 	$(CARGO_BUILD)
 else
-bolt: BOLT_INPUT = $(TARGET_DIR)/relocs/$(EXE)
-bolt: UNIVERSAL_OUT = $(TARGET_DIR)/relocs/$(EXE)
+bolt: BOLT_INPUT = $(TARGET_DIR)/relocs/$(BIN)
+bolt: UNIVERSAL_OUT = $(TARGET_DIR)/relocs/$(BIN)
 bolt: UNIVERSAL_LINK_FLAGS = -C link-arg=-Wl,--emit-relocs
 bolt: net $(addprefix universal-lib-,$(UNIVERSAL_ARCHES))
 	mkdir -p $(TARGET_DIR)/relocs
@@ -221,7 +236,7 @@ endif
 		--instrumentation-file-append-pid > $(BOLT_DIR)/instrument.log
 	$(if $(UNIVERSAL_ARCHES),$(foreach a,$(BOLT_ARCHES),$(call PROFILE_BENCHES,$(BOLT_DIR)/instrumented,$(BOLT_DIR),$(a),)),$(call PROFILE_BENCHES,$(BOLT_DIR)/instrumented,$(BOLT_DIR),,))
 	$(MERGE_FDATA) $(BOLT_DIR)/profile.fdata.*.fdata > $(BOLT_DIR)/merged.fdata 2> $(BOLT_DIR)/merge.log
-	$(LLVM_BOLT) $(BOLT_INPUT) -o $(EXE) \
+	$(LLVM_BOLT) $(BOLT_INPUT) -o "$(EXE)" \
 		-data=$(BOLT_DIR)/merged.fdata $(BOLT_FLAGS) > $(BOLT_DIR)/optimize.log
 
 # `make pgo` builds a single-ARCH binary with LLVM profile-guided optimization
@@ -242,13 +257,13 @@ endif
 	@test -x "$(LLVM_PROFDATA)" || { echo "llvm-profdata not found at $(LLVM_PROFDATA); install with: rustup component add llvm-tools" >&2; exit 1; }
 	rm -rf $(PGO_DIR)
 	mkdir -p $(PGO_DIR)
-	VARIFISH_PEXT="$(PEXT)" RUSTFLAGS="$(RUSTFLAGS_ARCH) -C profile-generate=$(CURDIR)/$(PGO_DIR)" \
+	$(BUILD_ENV) RUSTFLAGS="$(RUSTFLAGS_ARCH) -C profile-generate=$(CURDIR)/$(PGO_DIR)" \
 		$(CARGO) build --release --locked --target-dir $(PGO_GEN_DIR) --target $(BUILD_TARGET) $(CARGO_FEATURES)
-	$(call PROFILE_BENCHES,$(PGO_GEN_DIR)/$(BUILD_TARGET)/release/$(EXE),$(PGO_DIR),,LLVM_PROFILE_FILE=$(CURDIR)/$(PGO_DIR)/%p-%m.profraw)
+	$(call PROFILE_BENCHES,$(PGO_GEN_DIR)/$(BUILD_TARGET)/release/$(BIN),$(PGO_DIR),,LLVM_PROFILE_FILE=$(CURDIR)/$(PGO_DIR)/%p-%m.profraw)
 	"$(LLVM_PROFDATA)" merge -o $(PGO_DIR)/merged.profdata $(PGO_DIR)/*.profraw
-	VARIFISH_PEXT="$(PEXT)" RUSTFLAGS="$(RUSTFLAGS_ARCH) -C profile-use=$(CURDIR)/$(PGO_DIR)/merged.profdata" \
+	$(BUILD_ENV) RUSTFLAGS="$(RUSTFLAGS_ARCH) -C profile-use=$(CURDIR)/$(PGO_DIR)/merged.profdata" \
 		$(CARGO) build --release --locked --target-dir $(PGO_USE_DIR) --target $(BUILD_TARGET) $(CARGO_FEATURES)
-	cp $(PGO_USE_DIR)/$(BUILD_TARGET)/release/$(EXE) $(EXE)
+	cp $(PGO_USE_DIR)/$(BUILD_TARGET)/release/$(BIN) "$(EXE)"
 
 # Each request checks the cached file too. NETWORKS_URL can point at a mirror.
 net: chess-net atomic-net 3check-net crazyhouse-net antichess-net
@@ -273,5 +288,7 @@ help:
 	@echo "  the variants' benches (needs rustup's llvm-tools component)"
 	@echo "make chess-net, atomic-net, 3check-net, crazyhouse-net or antichess-net:"
 	@echo "  download that variant's network into nets/"
+	@echo "EVALFILE=<network> embeds a network, whose variant the engine starts in"
+	@echo "EXE=<path> names the binary, by default ./varifish"
 	@echo "TARGET=<Rust target> cross-compiles, as TARGET=aarch64-unknown-linux-gnu"
 	@echo "FEATURES=tune builds the search constants src/tune.rs lists as options"

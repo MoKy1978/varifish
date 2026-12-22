@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 
 use crate::misc::{IStream, get_hardware_concurrency};
-use crate::nnue::eval_file::{Networks, UseNnue};
+use crate::nnue::eval_file::{EMBEDDED, EmbeddedNetwork, Networks, UseNnue};
 use crate::options::{OptionsMap, UciOption};
 use crate::position::{Position, PositionSetError, START_FEN};
 use crate::search::{
@@ -113,19 +113,38 @@ variant::variants!(define_games);
 
 pub struct Engine {
     binary_directory: PathBuf,
+    embedded: Option<EmbeddedNetwork>,
 
     game: AnyGame,
     options: OptionsMap,
     shared: Arc<SharedState>,
+    // A search may have written to the hash or histories since their last reset.
+    dirty: bool,
 
     updates: UpdateContext,
     on_verify_network: UpdateInfoString,
 }
 
 impl Engine {
-    /// An engine playing chess. Network files are looked for in the working
-    /// directory and in `binary_directory`.
+    /// An engine playing chess, or the variant of the network the build
+    /// embeds. Network files are looked for in the working directory and in
+    /// `binary_directory`.
     pub fn new(binary_directory: PathBuf) -> Engine {
+        Engine::with_embedded(binary_directory, EMBEDDED)
+    }
+
+    /// An engine as `new` makes it, with `embedded` as the build's network.
+    pub fn with_embedded(binary_directory: PathBuf, embedded: Option<EmbeddedNetwork>) -> Engine {
+        let mut networks = Networks::default();
+        networks.load(&binary_directory, Path::new(""));
+        let variant = embedded.map_or_else(VariantKind::default, |network| {
+            let name = Path::new(network.name);
+            networks.load_bytes(name, network.bytes);
+            networks
+                .variant_of(name)
+                .unwrap_or_else(|| panic!("the embedded {} is not a network", network.name))
+        });
+
         let max_threads = 1024.max(4 * get_hardware_concurrency() as i32);
 
         let mut options = OptionsMap::default();
@@ -140,10 +159,7 @@ impl Engine {
         options.add("UCI_Chess960", UciOption::check(false));
         options.add(
             "UCI_Variant",
-            UciOption::combo(
-                VariantKind::default().name(),
-                &VariantKind::ALL.map(VariantKind::name),
-            ),
+            UciOption::combo(variant.name(), &VariantKind::ALL.map(VariantKind::name)),
         );
         options.add("UCI_LimitStrength", UciOption::check(false));
         options.add(
@@ -160,7 +176,10 @@ impl Engine {
             UciOption::combo(UseNnue::default().name(), &UseNnue::ALL.map(UseNnue::name)),
         );
         // Empty, it names each variant's default network.
-        options.add("EvalFile", UciOption::string(""));
+        options.add(
+            "EvalFile",
+            UciOption::string(embedded.map_or("", |network| network.name)),
+        );
         #[cfg(feature = "tune")]
         for tunable in crate::tune::ALL {
             options.add(
@@ -169,14 +188,13 @@ impl Engine {
             );
         }
 
-        let mut networks = Networks::default();
-        networks.load(&binary_directory, Path::new(""));
-
         let mut engine = Engine {
             binary_directory,
-            game: AnyGame::new(VariantKind::default(), false),
+            embedded,
+            game: AnyGame::new(variant, false),
             options,
             shared: Arc::new(SharedState::new(networks)),
+            dirty: false,
             updates: UpdateContext::default(),
             on_verify_network: Arc::new(|_| {}),
         };
@@ -194,6 +212,7 @@ impl Engine {
         debug_assert!(limits.perft == 0);
         self.verify_network()?;
 
+        self.dirty = true;
         let options = self.search_options();
         with_game!(&self.game, g => {
             g.threads
@@ -235,12 +254,16 @@ impl Engine {
     pub fn search_clear(&mut self) {
         self.wait_for_search_finished();
 
+        // Always release mapped files, even if there is no search state to clear.
+        self.init_tablebases();
+        if !self.dirty {
+            return;
+        }
+
         let threads = self.threads();
         self.shared_mut().tt.clear(threads);
         with_game!(&self.game, g => g.threads.clear(&self.shared));
-
-        // Free mapped files
-        self.init_tablebases();
+        self.dirty = false;
     }
 
     /// Finds the tables of the variant played in SyzygyPath's directories,
@@ -303,12 +326,16 @@ impl Engine {
 
         Ok(match name {
             "Threads" => {
-                self.resize_threads();
+                if self.dirty || self.threads() != self.options.get("Threads").as_int() as usize {
+                    self.resize_threads();
+                }
                 Some(self.thread_allocation_information_as_string())
             }
             "Hash" => {
                 let mb = self.options.get("Hash").as_int() as usize;
-                self.set_tt_size(mb);
+                if self.dirty || self.shared.tt.size_mb() != mb {
+                    self.set_tt_size(mb);
+                }
                 None
             }
             "Clear Hash" => {
@@ -373,6 +400,9 @@ impl Engine {
         // Reallocate the hash with the new threadpool size
         let mb = self.options.get("Hash").as_int() as usize;
         self.set_tt_size(mb);
+        // ThreadPool::set initializes histories. Resizing the hash alone
+        // leaves the histories dirty.
+        self.dirty = false;
     }
 
     fn set_tt_size(&mut self, mb: usize) {
@@ -418,7 +448,14 @@ impl Engine {
 
     fn load_network(&mut self, file: &Path) {
         let directory = self.binary_directory.clone();
-        self.shared_mut().networks.load(&directory, file);
+        let embedded = self
+            .embedded
+            .filter(|network| file == Path::new(network.name));
+        let networks = &mut self.shared_mut().networks;
+        match embedded {
+            Some(network) => networks.load_bytes(file, network.bytes),
+            None => networks.load(&directory, file),
+        }
         with_game!(&self.game, g => g.threads.clear(&self.shared));
     }
 

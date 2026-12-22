@@ -1231,7 +1231,7 @@ impl Position<Atomic> {
     #[inline(always)]
     fn atomic_remove_piece(&mut self, s: Square, dts: Option<&mut AtomicDirtyThreats>) {
         if let Some(dts) = dts {
-            self.update_piece_threats::<true, _>(self.piece_on(s), false, s, dts, Bitboard::ALL);
+            self.record_piece(self.piece_on(s), false, s, dts);
         }
         self.remove_piece(s, None);
     }
@@ -1242,7 +1242,7 @@ impl Position<Atomic> {
     fn atomic_put_piece(&mut self, pc: Piece, s: Square, dts: Option<&mut AtomicDirtyThreats>) {
         self.put_piece(pc, s, None);
         if let Some(dts) = dts {
-            self.update_piece_threats::<true, _>(pc, true, s, dts, Bitboard::ALL);
+            self.record_piece(pc, true, s, dts);
         }
     }
 
@@ -1255,16 +1255,7 @@ impl Position<Atomic> {
         to: Square,
         dts: Option<&mut AtomicDirtyThreats>,
     ) {
-        match dts {
-            None => self.move_piece(from, to, None),
-            Some(dts) => {
-                let pc = self.piece_on(from);
-                let from_to = from | to;
-                self.update_piece_threats::<true, _>(pc, false, from, dts, from_to);
-                self.move_piece(from, to, None);
-                self.update_piece_threats::<true, _>(pc, true, to, dts, from_to);
-            }
-        }
+        self.move_on_board(from, to, dts);
     }
 
     /// Unmakes a move, restoring the position exactly as it was before it.

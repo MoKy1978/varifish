@@ -328,8 +328,12 @@ fn random_games_match_shakmaty_and_incremental_state() {
 
 #[test]
 fn perft_matches_expected_and_shakmaty() {
-    // Exact values, as Fairy-Stockfish counts them.
+    // Shakmaty's zh-max-legals includes 225 drops.
+    let max_legals = "kBQ~4Q~/1r2Q~3/KQ~4Q~1/3Q~4/Q~4Q~2/2Q~4Q~/4Q~3/1Q4Q~1[QRBNP] w - - 0 1";
     let expected = [
+        (max_legals, false, 1, 462),
+        (max_legals, false, 2, 137),
+        // The remaining counts are from Fairy-Stockfish.
         (START_FEN, false, 4, 197_281u64),
         (
             "2k5/8/8/8/8/8/8/4K3[QRBNPqrbnp] w - - 0 1",

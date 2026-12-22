@@ -26,7 +26,7 @@ use crate::nnue::simd::*;
 
 /// The layer for architectures without a sequential dot product: a row of
 /// weights per output, from the inputs padded to a multiple of 16 with NEON
-/// or SSE2, or the weights traversed in transpose order to skip zero inputs.
+/// or SSE2. The portable path stores the rows transposed to skip zero inputs.
 #[cfg(not(enable_seq_opt))]
 #[inline(always)]
 pub(super) fn affine_transform_non_ssse3<const IN: usize, const OUT: usize>(
@@ -94,21 +94,56 @@ pub(super) fn affine_transform_non_ssse3<const IN: usize, const OUT: usize>(
         }
     }
 
-    #[cfg(not(any(use_neon, use_sse2)))]
-    {
-        output.copy_from_slice(biases);
+    #[cfg(not(vector))]
+    portable::<OUT>(output, weights, biases, &input[..IN]);
+}
 
-        // Traverse weights in transpose order to take advantage of input sparsity
-        for i in 0..IN {
-            if input[i] != 0 {
-                let w = &weights[i..];
-                let input = i32::from(input[i]);
-                for j in 0..OUT {
-                    output[j] =
-                        output[j].wrapping_add(i32::from(w[j * padded_input_dimensions]) * input);
-                }
-            }
+/// The file holds one padded row per output. The portable kernel reads all
+/// outputs for one nonzero input together, so transpose once on load.
+pub(super) const fn transposed_index(i: usize, stride: usize, outputs: usize) -> usize {
+    (i % stride) * outputs + i / stride
+}
+
+#[cfg(any(not(vector), test))]
+#[inline(always)]
+fn portable<const OUT: usize>(
+    output: &mut [i32; OUT],
+    weights: &[i8],
+    biases: &[i32; OUT],
+    input: &[u8],
+) {
+    if OUT == 1 {
+        output[0] = input.iter().zip(weights).fold(biases[0], |sum, (&x, &w)| {
+            sum.wrapping_add(i32::from(x) * i32::from(w))
+        });
+        return;
+    }
+    output.copy_from_slice(biases);
+    let mut add = |i: usize| {
+        let x = i32::from(input[i]);
+        let row = &weights[i * OUT..][..OUT];
+        for (y, &w) in output.iter_mut().zip(row) {
+            *y = y.wrapping_add(x * i32::from(w));
         }
+    };
+    let mut i = 0;
+    #[cfg(target_pointer_width = "64")]
+    for bytes in input.as_chunks::<8>().0 {
+        // Activations are in 0..=127. Adding 127 sets exactly the nonzero
+        // bytes' high bits, without carrying into an adjacent byte.
+        let group = u64::from_le_bytes(*bytes);
+        let mut bits = group.wrapping_add(0x7f7f_7f7f_7f7f_7f7f) & 0x8080_8080_8080_8080;
+        while bits != 0 {
+            add(i + bits.trailing_zeros() as usize / 8);
+            bits &= bits - 1;
+        }
+        i += 8;
+    }
+    while i < input.len() {
+        if input[i] != 0 {
+            add(i);
+        }
+        i += 1;
     }
 }
 
@@ -183,8 +218,10 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize, const PAIRED_INPUT
     const fn get_weight_index(i: usize) -> usize {
         if cfg!(enable_seq_opt) {
             Self::get_weight_index_scrambled(i)
-        } else {
+        } else if cfg!(vector) {
             i
+        } else {
+            transposed_index(i, Self::PADDED_INPUT_DIMENSIONS, OUT)
         }
     }
 
@@ -344,5 +381,32 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize, const PAIRED_INPUT
         // Use old implementation for the other architectures.
         #[cfg(not(enable_seq_opt))]
         affine_transform_non_ssse3::<IN, OUT>(output, &self.weights.0, &self.biases.0, input);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portable_affine_matches_padded_rows() {
+        let input = [0, 1, 2, 0, 0, 127, 0, 0, 64, 0, 0, 0, 0, 0, 0, 126, 0, 7, 0];
+        let rows: [i8; 3 * 32] = std::array::from_fn(|i| (i * 37) as i8);
+        let mut weights = [0; 3 * 32];
+        for (i, &w) in rows.iter().enumerate() {
+            weights[transposed_index(i, 32, 3)] = w;
+        }
+        let biases = [123, -42, i32::MAX];
+        let mut result = [0; 3];
+        portable(&mut result, &weights, &biases, &input);
+        for (i, row) in rows.as_chunks::<32>().0.iter().enumerate() {
+            let mut single = [0];
+            portable(&mut single, row, &[biases[i]], &input);
+            let expected = input.iter().zip(row).fold(biases[i], |sum, (&x, &w)| {
+                sum.wrapping_add(i32::from(x) * i32::from(w))
+            });
+            assert_eq!(result[i], expected);
+            assert_eq!(single[0], expected);
+        }
     }
 }

@@ -94,8 +94,7 @@ dependencies = [
 [[package]]
 name = "shakmaty"
 version = "0.30.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "112f34413cdc32e9c15d74798cd57583bfc228c42e8dd30570d1af62305fcdc4"
+source = "git+https://github.com/niklasf/shakmaty?rev=0eee17887bfc60085243d683cd41a71f87f1e18d#0eee17887bfc60085243d683cd41a71f87f1e18d"
 dependencies = [
  "arrayvec",
  "bitflags",
@@ -123,7 +122,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "varifish"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "shakmaty",
 ]

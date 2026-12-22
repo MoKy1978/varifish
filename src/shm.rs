@@ -155,6 +155,7 @@ mod unix {
     const MAP_FAILED: *mut c_void = !0 as *mut c_void;
     const MADV_HUGEPAGE: c_int = 14;
     const MADV_COLLAPSE: c_int = 25;
+    const HUGE_PAGE_BYTES: usize = 2 * 1024 * 1024;
     const MFD_CLOEXEC: c_uint = 1;
     const LOCK_EX: c_int = 2;
     const LOCK_UN: c_int = 8;
@@ -241,11 +242,10 @@ mod unix {
     /// Stockfish's mmap_huge_aligned maps them, so that huge pages can back
     /// them where the system allows it for shared memory.
     fn map_shared(fd: RawFd, size: usize) -> Option<NonNull<u8>> {
-        const ALIGNMENT: usize = 2 * 1024 * 1024;
         const PAGE_SIZE: usize = 4096;
-        if size >= ALIGNMENT {
+        if size >= HUGE_PAGE_BYTES {
             let mapping_size = size.next_multiple_of(PAGE_SIZE);
-            let reservation_size = mapping_size + ALIGNMENT;
+            let reservation_size = mapping_size + HUGE_PAGE_BYTES;
             // SAFETY: a new anonymous reservation, which aliases nothing.
             let reservation = unsafe {
                 mmap(
@@ -259,7 +259,7 @@ mod unix {
             };
             if reservation != MAP_FAILED {
                 let base = reservation.cast::<u8>();
-                let prefix = base.align_offset(ALIGNMENT);
+                let prefix = base.align_offset(HUGE_PAGE_BYTES);
                 // SAFETY: the aligned part lies inside the reservation, which
                 // MAP_FIXED replaces there; the rest is unmapped.
                 unsafe {
@@ -635,16 +635,21 @@ mod unix {
             unsafe { madvise(mapped.as_ptr().cast(), size, MADV_HUGEPAGE) };
 
             if creator {
-                // The creator fills it.
+                // Collapse before copying the network, so the kernel need
+                // not fault in and then copy every small page. Collapse
+                // needs at least one resident page per huge page.
                 // SAFETY: the mapping holds size bytes, and the value is
                 // plain data of that size.
                 unsafe {
+                    for offset in (0..size).step_by(HUGE_PAGE_BYTES) {
+                        mapped.as_ptr().add(offset).write_volatile(0);
+                    }
+                    madvise(mapped.as_ptr().cast(), size, MADV_COLLAPSE);
                     ptr::copy_nonoverlapping(
                         (initial_value as *const T).cast::<u8>(),
                         mapped.as_ptr(),
                         size,
                     );
-                    madvise(mapped.as_ptr().cast(), size, MADV_COLLAPSE);
                 }
             }
             self.mapped = mapped.cast();
@@ -718,7 +723,10 @@ mod tests {
         let mut second = unsafe { LargePageBox::<[u64; 600_000]>::zeroed() };
         for value in [&mut first, &mut second] {
             value[0] = 7;
-            value[1] = u64::from(std::process::id());
+            // Only Linux shares the mapping. WASI has no process ID.
+            if cfg!(target_os = "linux") {
+                value[1] = u64::from(std::process::id());
+            }
             value[2] = nanos;
             value[599_999] = 0x5eed;
         }

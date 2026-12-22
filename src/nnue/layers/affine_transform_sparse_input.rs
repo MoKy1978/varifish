@@ -40,7 +40,7 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
 
     /// The inputs read at a time, in chunks of 4 where the layer reads only
     /// the non-zero chunks, in pairs with SSE2 alone, one at a time
-    /// otherwise, when the weights stay in their order.
+    /// otherwise, when the weights are transposed on load.
     #[cfg(record_nnz)]
     const CHUNK_SIZE: usize = 4;
     #[cfg(all(sparse_input, not(record_nnz)))]
@@ -107,7 +107,7 @@ impl<const IN: usize, const OUT: usize, const WEIGHTS: usize>
         #[cfg(sparse_input)]
         return Self::get_weight_index_scrambled(i);
         #[cfg(not(sparse_input))]
-        i
+        super::affine_transform::transposed_index(i, Self::PADDED_INPUT_DIMENSIONS, OUT)
     }
 
     /// Read network parameters
