@@ -2654,14 +2654,20 @@ impl<V: Variant> Worker<V> {
                 && (pos.non_pawn_material(us) != 0 || (V::CRAZYHOUSE && pos.has_hand(us)))
                 && ply >= self.nmp_min_ply
                 && beta >= -2028
+                && !(V::ATOMIC && pos.atomic_under_blast_threat())
             {
                 debug_assert!(self.stack[ss - 1].current_move != Move::null());
 
                 // Null move dynamic reduction based on depth
                 // Odd threads reduce one ply less
-                let mut r =
-                    7 + depth / 3 + ((self.stack[ss].static_eval - beta) / 261).clamp(0, ply / 2)
-                        - (self.thread_idx & 1) as i32;
+                let nmp_base = if V::ATOMIC {
+                    6 + depth / 4
+                } else {
+                    7 + depth / 3
+                };
+                let mut r = nmp_base
+                    + ((self.stack[ss].static_eval - beta) / 261).clamp(0, ply / 2)
+                    - (self.thread_idx & 1) as i32;
                 r -= self.seek_mate as i32 * r / 2;
                 self.do_null_move(pos, ss);
 
