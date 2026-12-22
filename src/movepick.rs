@@ -64,6 +64,13 @@ fn scale_low_ply_history(entry: i32, mul: i64) -> i32 {
     q - (n >> 31)
 }
 
+#[inline(always)]
+fn expand_king(b: Bitboard) -> Bitboard {
+    use crate::bitboard::shift;
+    let h = b | shift(b, EAST) | shift(b, WEST);
+    h | shift(h, NORTH) | shift(h, SOUTH)
+}
+
 /// A move and its score for ordering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -713,6 +720,8 @@ impl<'a> MovePicker<'a> {
         let us = pos.side_to_move();
 
         let mut threat_by_lesser = [Bitboard::EMPTY; PIECE_TYPE_NB];
+        let mut blast_bombs = [Bitboard::EMPTY; PIECE_TYPE_NB];
+        let mut any_threat_by_lesser = [Bitboard::EMPTY; PIECE_TYPE_NB];
         if T == QUIETS && !V::ANTICHESS {
             // In Atomic, squares next to the opponent's king are immune to
             // enemy captures, since capturing there explodes their own king.
@@ -730,6 +739,31 @@ impl<'a> MovePicker<'a> {
             threat_by_lesser[QUEEN.idx()] =
                 (pos.threats_by(ROOK) & vulnerable) | threat_by_lesser[ROOK.idx()];
             threat_by_lesser[KING.idx()] = Bitboard::EMPTY;
+
+            if V::ATOMIC {
+                let them = !us;
+                let victims = pos.pieces_c(us);
+                blast_bombs[KNIGHT.idx()] = threat_by_lesser[KNIGHT.idx()]
+                    & victims
+                    & !expand_king(pos.pieces_c(them) ^ pos.pieces_cpt(them, PAWN));
+                blast_bombs[BISHOP.idx()] = blast_bombs[KNIGHT.idx()];
+                blast_bombs[ROOK.idx()] = threat_by_lesser[ROOK.idx()]
+                    & victims
+                    & !expand_king(pos.pieces_cpt2(them, ROOK, QUEEN));
+                blast_bombs[QUEEN.idx()] = threat_by_lesser[QUEEN.idx()]
+                    & victims
+                    & !expand_king(pos.pieces_cpt(them, QUEEN));
+
+                any_threat_by_lesser[KNIGHT.idx()] =
+                    threat_by_lesser[KNIGHT.idx()] | expand_king(blast_bombs[KNIGHT.idx()]);
+                any_threat_by_lesser[BISHOP.idx()] = any_threat_by_lesser[KNIGHT.idx()];
+                any_threat_by_lesser[ROOK.idx()] =
+                    threat_by_lesser[ROOK.idx()] | expand_king(blast_bombs[ROOK.idx()]);
+                any_threat_by_lesser[QUEEN.idx()] =
+                    threat_by_lesser[QUEEN.idx()] | expand_king(blast_bombs[QUEEN.idx()]);
+            } else {
+                any_threat_by_lesser = threat_by_lesser;
+            }
         }
 
         let threats = if T == CAPTURES && !ml.is_empty() {
@@ -788,11 +822,21 @@ impl<'a> MovePicker<'a> {
                 value += ch[5][idx].get();
 
                 if !V::ANTICHESS {
-                    // penalty for moving to a square threatened by a lesser
-                    // piece or bonus for escaping an attack by a lesser piece.
-                    let threats = threat_by_lesser[pt.idx() & 7];
-                    let escape = (!V::CRAZYHOUSE || !m.is_drop()) && threats.has(from);
-                    let delta = escape as i32 - threats.has(to) as i32;
+                    // penalty for moving into direct or collateral blast danger
+                    // from a lesser piece, or bonus for escaping it.
+                    let pt_i = pt.idx() & 7;
+                    let any_threats = any_threat_by_lesser[pt_i];
+                    let escape = (!V::CRAZYHOUSE || !m.is_drop()) && any_threats.has(from);
+                    let bombs = blast_bombs[pt_i];
+                    let threatened_to = if !V::ATOMIC || !bombs.has(from) {
+                        any_threats.has(to)
+                    } else {
+                        threat_by_lesser[pt_i].has(to)
+                            || (crate::attacks::pseudo_attacks(KING, to)
+                                & (bombs ^ crate::bitboard::square_bb(from)))
+                            .any()
+                    };
+                    let delta = escape as i32 - threatened_to as i32;
                     value += THREAT_VALUE[pt.idx()] * delta;
                 }
 
