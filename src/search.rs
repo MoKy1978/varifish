@@ -3092,6 +3092,16 @@ impl<V: Variant> Worker<V> {
 
             let node_count = if root_node { self.nodes() } else { 0 };
 
+            let atomic_capture_gain = if V::ATOMIC && capture {
+                if pos.capture(mv) {
+                    pos.atomic_blast_value(mv)
+                } else {
+                    1561
+                }
+            } else {
+                0
+            };
+
             // Step 17. Make the move
             self.do_move(sh, pos, mv, gives_check, capture, ss);
 
@@ -3142,7 +3152,12 @@ impl<V: Variant> Worker<V> {
                 }
 
                 if capture {
-                    self.stack[ss].stat_score = (973 * pos.captured_piece().value()
+                    let captured_val = if V::ATOMIC {
+                        atomic_capture_gain
+                    } else {
+                        pos.captured_piece().value()
+                    };
+                    self.stack[ss].stat_score = (973 * captured_val
                         + 124
                             * self.hist.capture_history[self.stack[ss].capture_entry as usize]
                                 .get())
