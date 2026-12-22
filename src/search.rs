@@ -3546,7 +3546,8 @@ impl<V: Variant> Worker<V> {
         }
 
         // Check if we have an upcoming move that draws by repetition
-        if alpha < VALUE_DRAW && pos.upcoming_repetition(ply) {
+        let can_repeat = alpha < VALUE_DRAW && pos.upcoming_repetition(ply);
+        if can_repeat {
             alpha = value_draw(self.nodes());
             if alpha >= beta {
                 return alpha;
@@ -3696,9 +3697,14 @@ impl<V: Variant> Worker<V> {
             };
             let eval = to_corrected_static_eval(unadjusted_static_eval, correction_value);
             self.stack[ss].static_eval = eval;
+            // In Atomic, mate scores are included: PV nodes have no TT cutoff,
+            // so a known mate would be lost here. A side that can repeat is not mated.
             best_value = if tt_hit
                 && supports_eval_adjustment(&tt_data, eval)
-                && !is_decisive(tt_data.value)
+                && (!is_decisive(tt_data.value)
+                    || (V::ATOMIC
+                        && is_mate_or_mated(tt_data.value)
+                        && !(can_repeat && is_loss(tt_data.value))))
             {
                 tt_data.value
             } else {
@@ -3712,8 +3718,10 @@ impl<V: Variant> Worker<V> {
                     return VALUE_DRAW;
                 }
 
-                debug_assert!(!is_decisive(best_value));
-                best_value = (478 * best_value + 546 * beta) / 1024;
+                if !V::ATOMIC || !is_decisive(best_value) {
+                    debug_assert!(!is_decisive(best_value));
+                    best_value = (478 * best_value + 546 * beta) / 1024;
+                }
 
                 if !self.stack[ss].tt_hit {
                     tt_writer.write(
@@ -3884,6 +3892,16 @@ impl<V: Variant> Worker<V> {
 
         if !is_decisive(best_value) && best_value > beta {
             best_value = (482 * best_value + 542 * beta) / 1024;
+        }
+
+        // Keep the entry that supplied an unchanged mate score: its bound is
+        // right and its depth is greater.
+        if V::ATOMIC
+            && best_move == Move::none()
+            && is_mate_or_mated(best_value)
+            && best_value == tt_data.value
+        {
+            return best_value;
         }
 
         // Step 10. Save gathered info in transposition table. The static
