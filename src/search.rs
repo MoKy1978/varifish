@@ -3679,11 +3679,23 @@ impl<V: Variant> Worker<V> {
             return tt_data.value;
         }
 
+        let blast_evasions = if V::ATOMIC && !self.stack[ss].in_check {
+            atomic::blast_threat_evasions(pos)
+        } else {
+            None
+        };
+        let in_blast_threat = blast_evasions.is_some();
+        let filter_blast_quiets = in_blast_threat
+            && ply + 2 < MAX_PLY
+            && pos.rule50_count() < 99
+            && !pos.upcoming_repetition(ply);
+        let mut skipped_blast_quiet = false;
+
         // Step 4. Static evaluation of the position
         let mut unadjusted_static_eval = VALUE_NONE;
         let mut best_value;
         let futility_base;
-        if self.stack[ss].in_check || antichess_resolve {
+        if self.stack[ss].in_check || in_blast_threat || antichess_resolve {
             best_value = -VALUE_INFINITE;
             futility_base = -VALUE_INFINITE;
         } else {
@@ -3753,7 +3765,8 @@ impl<V: Variant> Worker<V> {
             // prepare to search the moves. We presently use two stages of move
             // generator in quiescence search: captures, or evasions only when in
             // check.
-            let mut mp = MovePicker::new(pos, tt_data.mv, DEPTH_QS, [cont_hist; 6], ply);
+            let mp_depth = if in_blast_threat { 1 } else { DEPTH_QS };
+            let mut mp = MovePicker::new(pos, tt_data.mv, mp_depth, [cont_hist; 6], ply);
 
             // Step 5. Loop through all legal moves until no moves remain or a
             // beta cutoff occurs.
@@ -3765,8 +3778,18 @@ impl<V: Variant> Worker<V> {
 
                 debug_assert!(mv.is_ok());
 
-                let gives_check = pos.gives_check(mv);
                 let capture = pos.capture_stage(mv);
+                if !capture
+                    && filter_blast_quiets
+                    && let Some((evade_from, evade_to)) = blast_evasions
+                    && !evade_from.has(mv.from_sq())
+                    && !evade_to.has(mv.to_sq())
+                    && (!pv_node || best_value > -VALUE_INFINITE)
+                {
+                    skipped_blast_quiet = true;
+                    continue;
+                }
+                let gives_check = pos.gives_check(mv);
 
                 move_count += 1;
 
@@ -3808,8 +3831,8 @@ impl<V: Variant> Worker<V> {
                         }
                     }
 
-                    // Skip non-captures
-                    if !capture {
+                    // Skip non-captures unless evading an Atomic check or blast threat
+                    if !capture && !(V::ATOMIC && (self.stack[ss].in_check || in_blast_threat)) {
                         continue;
                     }
 
@@ -3870,7 +3893,9 @@ impl<V: Variant> Worker<V> {
             // where no capture searched does not mean none was legal, checks
             // for a legal quiet move.
             let us = pos.side_to_move();
-            if if V::ATOMIC {
+            if V::ATOMIC && skipped_blast_quiet {
+                best_value = mated_in(ply + 2);
+            } else if if V::ATOMIC {
                 !pos.atomic_has_legal_quiet()
             } else {
                 (pawn_single_push_bb(us, pos.pieces_cpt(us, PAWN)) & !pos.pieces()).is_empty()

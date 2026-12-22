@@ -10,7 +10,7 @@
 //! modified for varifish in 2026.
 
 use super::*;
-use crate::attacks::pseudo_attacks;
+use crate::attacks::{between_bb, pseudo_attacks};
 use crate::bitboard::square_bb;
 
 // The search parameter that is Atomic's own: every other constant and
@@ -56,6 +56,36 @@ pub(super) fn capture_futility_eligible<V: Variant>(pos: &Position<V>, m: Move) 
         & !pos.pieces_pt(PAWN)
         & !square_bb(m.from_sq());
     non_pawn_bycatch.is_empty()
+}
+
+/// Quiet move origins and single-slider ray squares that can parry an active
+/// enemy blast threat against our king in quiescence search.
+pub(super) fn blast_threat_evasions<V: Variant>(pos: &Position<V>) -> Option<(Bitboard, Bitboard)> {
+    let us = pos.side_to_move();
+    if !pos.has_king(us) || !pos.has_king(!us) {
+        return None;
+    }
+
+    let our_ksq = pos.king_square(us);
+    let their_ksq = pos.king_square(!us);
+    let ring = pseudo_attacks(KING, our_ksq) & pos.pieces_c(us) & !pseudo_attacks(KING, their_ksq);
+    if ring.is_empty() || !pos.atomic_under_blast_threat() {
+        return None;
+    }
+
+    let capturers = pos.pieces_c(!us) ^ square_bb(their_ksq);
+    let mut evade_from = square_bb(our_ksq);
+    let mut evade_to = Bitboard::EMPTY;
+    for s in ring {
+        let atk = pos.attackers_to(s) & capturers;
+        if atk.any() {
+            evade_from |= square_bb(s);
+            if !atk.more_than_one() {
+                evade_to |= between_bb(atk.lsb(), s) ^ square_bb(s);
+            }
+        }
+    }
+    Some((evade_from, evade_to))
 }
 
 impl<V: Variant> Worker<V> {
