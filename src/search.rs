@@ -2933,6 +2933,7 @@ impl<V: Variant> Worker<V> {
                                 + 234
                                 + 238 * lmr_depth
                                 + captured_piece.value()
+                                - if V::ATOMIC { moved_piece.value() } else { 0 }
                                 + 117 * capt_hist / 1024;
 
                             if futility_value <= alpha {
@@ -3791,7 +3792,12 @@ impl<V: Variant> Worker<V> {
                             continue;
                         }
 
-                        let futility_value = futility_base + pos.piece_on(mv.to_sq()).value();
+                        let futility_value = futility_base + pos.piece_on(mv.to_sq()).value()
+                            - if V::ATOMIC {
+                                pos.moved_piece(mv).value()
+                            } else {
+                                0
+                            };
 
                         // If static eval + value of piece we are going to capture
                         // is much lower than alpha, we can prune this move.
