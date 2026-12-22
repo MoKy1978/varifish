@@ -3048,11 +3048,13 @@ impl<V: Variant> Worker<V> {
                         - corr_val_adj
                         - (ply > self.root_depth) as i32 * 42;
 
-                    extension = 1
-                        + (value < singular_beta - double_margin) as i32
-                        + (value < singular_beta - triple_margin) as i32;
+                    if !V::ATOMIC || tt_data.value.abs() * 100 / PAWN_VALUE <= 1500 {
+                        extension = 1
+                            + (value < singular_beta - double_margin) as i32
+                            + (value < singular_beta - triple_margin) as i32;
 
-                    depth += 1;
+                        depth += 1;
+                    }
                 }
                 // Multi-cut pruning
                 // Our ttMove is assumed to fail high based on the bound of
