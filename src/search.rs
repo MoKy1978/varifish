@@ -2910,7 +2910,12 @@ impl<V: Variant> Worker<V> {
                 && !is_loss(best_value)
             {
                 // Skip quiet moves if movecount exceeds our threshold
-                if move_count >= (3 + depth * depth) / (2 - improving as i32) {
+                let mcp_threshold = if V::ATOMIC {
+                    (9 + depth * depth) / (3 - improving as i32)
+                } else {
+                    (3 + depth * depth) / (2 - improving as i32)
+                };
+                if move_count >= mcp_threshold {
                     mp.skip_quiet_moves();
                 }
 
