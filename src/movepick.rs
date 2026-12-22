@@ -748,15 +748,9 @@ impl<'a> MovePicker<'a> {
             None
         };
 
-        // In Atomic a capture is worth what its blast explodes, and a queen
-        // promotion that captures nothing, nothing.
-        let blast_value = |m: Move| {
-            if pos.capture(m) {
-                pos.atomic_blast_value(m)
-            } else {
-                0
-            }
-        };
+        // In Atomic king-exploding captures sort first, regular captures count
+        // their 3x3 blast, and quiet queen promotions count their material gain.
+        let blast_value = |m: Move| pos.atomic_capture_order_value(m);
 
         let mut it = self.cur;
         for &m in ml {

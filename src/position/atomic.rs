@@ -169,6 +169,27 @@ impl<V: Variant> Position<V> {
         value
     }
 
+    /// Ordering score for Atomic capture-stage moves: immediate king explosions
+    /// sort first, regular captures use 3x3 blast balance, and quiet queen
+    /// promotions count the promoted queen less the pawn.
+    #[inline(always)]
+    pub(crate) fn atomic_capture_order_value(&self, m: Move) -> Value {
+        if self.capture(m) {
+            let them = !self.side_to_move;
+            if self.has_king(them)
+                && (pseudo_attacks(KING, m.to_sq()) | m.to_sq()).has(self.king_square(them))
+            {
+                VALUE_MATE
+            } else {
+                self.atomic_blast_value(m)
+            }
+        } else if m.type_of() == PROMOTION && m.promotion_type() == QUEEN {
+            ATOMIC_CAPTURE_PIECE_VALUE[W_QUEEN.idx()] - ATOMIC_CAPTURE_PIECE_VALUE[W_PAWN.idx()]
+        } else {
+            0
+        }
+    }
+
     /// The pieces of `!c` attacking the king of `c`: none when either king is
     /// missing or the kings are adjacent.
     #[inline(always)]
