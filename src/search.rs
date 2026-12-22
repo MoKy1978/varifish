@@ -2717,6 +2717,7 @@ impl<V: Variant> Worker<V> {
             let prob_cut_beta = beta + 242 - 66 * improving as i32;
             if !V::ANTICHESS
                 && depth >= 3
+                && (!V::ATOMIC || !self.seek_mate)
                 && !is_decisive(beta)
                 && !(is_valid(tt_data.value) && tt_data.value < prob_cut_beta)
             {
